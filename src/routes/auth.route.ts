@@ -1,43 +1,95 @@
 import express from "express";
-import {
-  register,
-  login,
-  verifyEmail,
-  refreshAccessToken,
-  logout,
-  resendOtp,
-  getMe,
-  forgotPassword,
-  resetPassword,
-} from "../controllers/auth.controller";
-import validate from "../middlewares/validate"; // Middleware Zod
-import {
-  googleAuth,
-  googleCallbackHandler,
-} from "../controllers/auth.controller";
 import passport from "passport";
+import * as authController from "../controllers/auth.controller";
 import { protect } from "../middlewares/auth.middleware";
-// Bạn nhớ tạo file validation Zod cho các body này nhé (email, password...)
+import validate from "../middlewares/validate"; // Middleware quan trọng nhất
+import { authLimiter, otpLimiter } from "../middlewares/rateLimiter";
+
+// Import Zod Schemas (Đã define ở các bước trước)
+import {
+  registerSchema,
+  loginSchema,
+  verifyEmailSchema,
+  refreshTokenSchema,
+  forgotPasswordSchema,
+  resetPasswordSchema,
+} from "../validations/auth.validation";
 
 const router = express.Router();
 
-router.get("/google", googleAuth);
-router.get("/me", protect, getMe);
-// Route callback (Cần thêm middleware của passport để nó parse dữ liệu từ Google)
+// ==========================================
+// 1. SOCIAL AUTH (Google)
+// ==========================================
+router.get("/google", authController.googleAuth);
+
 router.get(
   "/google/callback",
   passport.authenticate("google", {
     session: false,
-    failureRedirect: "/login",
+    failureRedirect: `${process.env.CLIENT_URL}/login?error=auth_failed`,
   }),
-  googleCallbackHandler
+  authController.googleCallbackHandler
 );
-router.post("/register", register);
-router.post("/verify-email", verifyEmail);
-router.post("/login", login);
-router.post("/refresh-token", refreshAccessToken);
-router.post("/logout", logout);
-router.post("/resend-otp", resendOtp);
-router.post("/forgot-password", forgotPassword);
-router.post("/reset-password/:token", resetPassword);
+
+// ==========================================
+// 2. AUTHENTICATION (Rate Limit + Validation)
+// ==========================================
+
+// Register: Giới hạn request + Validate Body
+router.post(
+  "/register",
+  authLimiter,
+  validate(registerSchema),
+  authController.register
+);
+
+// Login: Giới hạn request + Validate Body
+router.post("/login", authLimiter, validate(loginSchema), authController.login);
+
+// Verify Email (OTP)
+// Validate query (nếu link) hoặc body (nếu form) tùy FE
+router.post(
+  "/verify-email",
+  // validate(verifyEmailSchema), // Bật lên nếu schema khớp với body
+  authController.verifyEmail
+);
+
+// Refresh Token
+router.post(
+  "/refresh-token",
+  // validate(refreshTokenSchema),
+  authController.refreshAccessToken
+);
+
+// Logout
+router.post("/logout", authController.logout);
+
+// ==========================================
+// 3. PASSWORD & OTP MANAGEMENT
+// ==========================================
+
+// Resend OTP: Rate Limit chặt hơn (otpLimiter)
+router.post("/resend-otp", otpLimiter, authController.resendOtp);
+
+// Forgot Password
+router.post(
+  "/forgot-password",
+  otpLimiter,
+  validate(forgotPasswordSchema),
+  authController.forgotPassword
+);
+
+// Reset Password
+// Lưu ý: Token nên gửi trong BODY để an toàn, nhưng nếu bạn thích để trên URL thì controller phải hỗ trợ req.params
+router.post(
+  "/reset-password", // Hoặc "/reset-password/:token" nếu thích kiểu cũ
+  validate(resetPasswordSchema),
+  authController.resetPassword
+);
+
+// ==========================================
+// 4. USER INFO
+// ==========================================
+router.get("/me", protect, authController.getMe);
+
 export default router;

@@ -4,36 +4,63 @@ import {
   authorize,
   optionalAuth,
 } from "../middlewares/auth.middleware";
-import { uploadTrackFiles } from "../config/multer"; // Middleware xử lý file
+import validate from "../middlewares/validate";
+
+// 🔥 FIX: Import từ file cấu hình mới (config/upload.ts)
+// File này chứa cấu hình upload lên B2 cho Audio/Cover
+import { uploadTrackFiles } from "../config/upload";
+
 import * as trackController from "../controllers/track.controller";
+
+// Import Schemas
+import {
+  createTrackSchema,
+  updateTrackSchema,
+  getTracksSchema,
+} from "../validations/track.validation";
 
 const router = express.Router();
 
-// --- PUBLIC ---
-router.get("/", optionalAuth, trackController.getTracks);
+// ==========================================
+// 🟢 PUBLIC ROUTES
+// ==========================================
+
+// Lấy danh sách (Có validate query)
+router.get(
+  "/",
+  optionalAuth, // Để check bài Private của chính mình hoặc check isLiked
+  validate(getTracksSchema),
+  trackController.getTracks
+);
+
+// Xem chi tiết
 router.get("/:id", optionalAuth, trackController.getTrackDetail);
 
-// --- PROTECTED ---
+// ==========================================
+// 🟠 PROTECTED ROUTES (Artist & Admin)
+// ==========================================
 router.use(protect);
 
-// Create: Artist & Admin
+// 1. UPLOAD
+// Thứ tự: Check quyền -> Upload Multer (B2) -> Validate Body (Zod) -> Controller
 router.post(
-  "/upload",
+  "/", // Chuẩn RESTful thì là POST / (tương ứng với /api/tracks)
   authorize("artist", "admin"),
-  uploadTrackFiles, // Hỗ trợ 2 field: 'audio', 'coverImage'
+  uploadTrackFiles,
+  validate(createTrackSchema),
   trackController.uploadTrack
 );
 
-// Update: Artist & Admin (Chủ sở hữu)
-// Dùng uploadTrackFiles để cho phép update ảnh bìa (audio ko update đc)
+// 2. UPDATE
 router.patch(
   "/:id",
   authorize("artist", "admin"),
   uploadTrackFiles,
+  validate(updateTrackSchema),
   trackController.updateTrack
 );
 
-// Delete: Artist & Admin
+// 3. DELETE
 router.delete(
   "/:id",
   authorize("artist", "admin"),

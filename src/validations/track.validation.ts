@@ -1,38 +1,91 @@
 import { z } from "zod";
+import {
+  booleanSchema,
+  genreIdsSchema,
+  nullableObjectIdSchema,
+  objectIdSchema,
+  tagsSchema,
+} from "./common.validate";
 
-// 1. Schema cho API Upload (POST)
+// --- 1. CREATE TRACK SCHEMA ---
 export const createTrackSchema = z.object({
   body: z.object({
-    // THAY ĐỔI: Bỏ object config bên trong z.string(), dùng .min() để báo lỗi
-    title: z
-      .string()
-      .trim() // Cắt khoảng trắng
-      .min(1, "Tiêu đề là bắt buộc") // Nếu rỗng sẽ báo lỗi này
-      .max(100, "Tiêu đề quá dài"),
+    // Basic Info
+    title: z.string().trim().min(1, "Tiêu đề là bắt buộc").max(150),
+    description: z.string().max(2000).optional(),
 
-    artistId: z.string().regex(/^[0-9a-fA-F]{24}$/, "Artist ID không hợp lệ"), // Kiểm tra ID Mongo
+    // Relations
+    artistId: objectIdSchema,
+    featuringArtistIds: genreIdsSchema.optional(),
+    albumId: nullableObjectIdSchema,
+    genreIds: genreIdsSchema,
 
-    // Các trường tùy chọn
-    albumId: z
-      .string()
-      .regex(/^[0-9a-fA-F]{24}$/, "Album ID lỗi")
-      .optional(),
+    // 🔥 NEW METADATA FIELDS (Production Standard)
+    trackNumber: z.coerce.number().min(1).default(1),
+    diskNumber: z.coerce.number().min(1).default(1),
+    releaseDate: z.coerce.date().optional(), // "2024-01-01" -> Date Object
 
-    genre: z.string().optional(),
+    isExplicit: booleanSchema.default(false), // Nhãn E (Explicit Content)
+
+    copyright: z.string().trim().max(200).optional(),
+    isrc: z.string().trim().max(20).optional(), // Mã định danh quốc tế
+    lyrics: z.string().optional(), // Lời bài hát
+    tags: tagsSchema.default([]).optional(), // Tags tìm kiếm ["Pop", "Chill"]
+
+    // Technical
+    duration: z.coerce.number().min(0).default(0),
+    isPublic: booleanSchema,
   }),
 });
 
-// 2. Schema cho API Lấy danh sách (GET)
+// --- 2. UPDATE TRACK SCHEMA ---
+export const updateTrackSchema = z.object({
+  params: z.object({
+    id: objectIdSchema,
+  }),
+  body: z.object({
+    title: z.string().trim().min(1).max(150).optional(),
+    description: z.string().max(2000).optional(),
+
+    isPublic: booleanSchema.optional(),
+
+    albumId: nullableObjectIdSchema,
+    genreIds: genreIdsSchema.optional(),
+    featuringArtistIds: genreIdsSchema.optional(),
+    tags: tagsSchema.default([]).optional(),
+
+    // Update Metadata
+    trackNumber: z.coerce.number().min(1).optional(),
+    diskNumber: z.coerce.number().min(1).optional(),
+    releaseDate: z.coerce.date().optional(),
+    isExplicit: booleanSchema.optional(),
+    copyright: z.string().trim().max(200).optional(),
+    isrc: z.string().trim().max(20).optional(),
+    lyrics: z.string().optional(),
+
+    duration: z.coerce.number().min(0).optional(),
+  }),
+});
+
+// --- 3. GET TRACKS SCHEMA (Filter) ---
 export const getTracksSchema = z.object({
   query: z.object({
-    // Dùng z.coerce để ép kiểu từ string sang number
     page: z.coerce.number().min(1).default(1),
     limit: z.coerce.number().min(1).max(100).default(10),
-    keyword: z.string().optional(),
-    artistId: z.string().optional(),
+    keyword: z.string().trim().optional(),
+
+    artistId: objectIdSchema.optional(),
+    albumId: objectIdSchema.optional(),
+    genreId: objectIdSchema.optional(),
+
+    status: z.enum(["pending", "ready", "failed", "processing"]).optional(),
+
+    // Sort Options (Nâng cao)
+    sort: z.enum(["newest", "oldest", "popular", "name"]).default("newest"),
   }),
 });
 
-// 3. Export Type (để dùng trong Service/Controller nếu cần)
+// --- EXPORT TYPES ---
 export type CreateTrackInput = z.infer<typeof createTrackSchema>["body"];
-export type GetTracksQuery = z.infer<typeof getTracksSchema>["query"];
+export type UpdateTrackInput = z.infer<typeof updateTrackSchema>["body"];
+export type TrackFilterInput = z.infer<typeof getTracksSchema>["query"];

@@ -1,16 +1,17 @@
-import e, { Request, Response } from "express";
+import { Request, Response } from "express";
+import passport from "passport";
+import httpStatus from "http-status"; // Import thêm enum status
 import catchAsync from "../utils/catchAsync";
 import AuthService from "../services/auth.service";
-import passport from "passport";
 import { generateTokens, setRefreshTokenCookie } from "../utils/token";
 
-// 1. Google Auth (Start) - Giữ nguyên vì là Redirect
+// 1. Google Auth (Start)
 export const googleAuth = passport.authenticate("google", {
   scope: ["profile", "email"],
   session: false,
 });
 
-// 2. Google Callback (End) - Giữ nguyên vì là Redirect
+// 2. Google Callback (End)
 export const googleCallbackHandler = async (req: Request, res: Response) => {
   const user: any = req.user;
 
@@ -31,8 +32,7 @@ export const googleCallbackHandler = async (req: Request, res: Response) => {
 export const register = catchAsync(async (req: Request, res: Response) => {
   const user = await AuthService.register(req.body);
 
-  // ✅ CHUẨN HÓA: Bọc email vào trong 'data'
-  res.status(201).json({
+  res.status(httpStatus.CREATED).json({
     success: true,
     message: "Đăng ký thành công. Vui lòng kiểm tra email.",
     data: {
@@ -43,13 +43,18 @@ export const register = catchAsync(async (req: Request, res: Response) => {
 
 // 4. Verify Email
 export const verifyEmail = catchAsync(async (req: Request, res: Response) => {
-  const { email, otp } = req.body;
+  // Lấy otp từ query hoặc body tùy thiết kế FE (Validation schema của bạn dùng query? Kiểm tra lại)
+  // Trong schema trước bạn define: query: { token: ... } -> nên lấy từ req.query
+  // Nhưng ở đây bạn dùng req.body.otp -> Hãy thống nhất.
+  // Code dưới đây hỗ trợ cả hai cho linh hoạt
+  const email = req.body.email || req.query.email;
+  const otp = req.body.otp || req.query.token;
+
   const result = await AuthService.verifyEmail(email, otp);
 
   setRefreshTokenCookie(res, result.refreshToken);
 
-  // ✅ CHUẨN HÓA: Bọc accessToken và user vào 'data'
-  res.json({
+  res.status(httpStatus.OK).json({
     success: true,
     message: "Xác thực thành công!",
     data: {
@@ -60,7 +65,6 @@ export const verifyEmail = catchAsync(async (req: Request, res: Response) => {
         fullName: result.user.fullName,
         role: result.user.role,
         email: result.user.email,
-
         avatar: result.user.avatar,
       },
     },
@@ -71,9 +75,9 @@ export const verifyEmail = catchAsync(async (req: Request, res: Response) => {
 export const login = catchAsync(async (req: Request, res: Response) => {
   const result = await AuthService.login(req.body);
 
-  // Case 1: Chưa verify (Lỗi nghiệp vụ)
+  // Case: Chưa verify
   if (result.status === "UNVERIFIED") {
-    return res.status(403).json({
+    return res.status(httpStatus.FORBIDDEN).json({
       success: false,
       errorCode: "UNVERIFIED_ACCOUNT",
       message: "Tài khoản chưa được xác thực",
@@ -83,12 +87,10 @@ export const login = catchAsync(async (req: Request, res: Response) => {
     });
   }
 
-  // Case 2: Success
-  const rememberMe = req.body.rememberMe;
-  setRefreshTokenCookie(res, result.refreshToken!, rememberMe);
+  // Case: Success
+  setRefreshTokenCookie(res, result.refreshToken!, req.body.rememberMe);
 
-  // ✅ CHUẨN HÓA: Bọc vào 'data'
-  res.json({
+  res.status(httpStatus.OK).json({
     success: true,
     message: "Đăng nhập thành công",
     data: {
@@ -97,7 +99,7 @@ export const login = catchAsync(async (req: Request, res: Response) => {
         id: result.user._id,
         email: result.user.email,
         username: result.user.username,
-        fullName: result.user.fullName, // Nhất quán với Frontend
+        fullName: result.user.fullName,
         role: result.user.role,
         avatar: result.user.avatar,
       },
@@ -108,13 +110,12 @@ export const login = catchAsync(async (req: Request, res: Response) => {
 // 6. Refresh Token
 export const refreshAccessToken = catchAsync(
   async (req: Request, res: Response) => {
-    const cookieToken = req.cookies.refreshToken;
+    const cookieToken = req.cookies.refreshToken; // Hoặc req.body.refreshToken
     const result = await AuthService.refreshToken(cookieToken);
 
     setRefreshTokenCookie(res, result.refreshToken);
 
-    // ✅ CHUẨN HÓA: Bọc vào 'data', đổi tên userInfo -> user cho đồng bộ với Login
-    res.json({
+    res.status(httpStatus.OK).json({
       success: true,
       data: {
         accessToken: result.accessToken,
@@ -133,8 +134,7 @@ export const refreshAccessToken = catchAsync(
 
 // 7. Get Me
 export const getMe = (req: Request, res: Response) => {
-  // ✅ CHUẨN HÓA: req.user đã là object, bọc vào data
-  res.status(200).json({
+  res.status(httpStatus.OK).json({
     success: true,
     data: req.user,
   });
@@ -143,9 +143,7 @@ export const getMe = (req: Request, res: Response) => {
 // 8. Logout
 export const logout = catchAsync(async (req: Request, res: Response) => {
   res.clearCookie("refreshToken");
-
-  // ✅ CHUẨN HÓA: Response đơn giản
-  res.json({
+  res.status(httpStatus.OK).json({
     success: true,
     message: "Đăng xuất thành công",
   });
@@ -154,28 +152,32 @@ export const logout = catchAsync(async (req: Request, res: Response) => {
 // 9. Resend OTP
 export const resendOtp = catchAsync(async (req: Request, res: Response) => {
   await AuthService.resendOtp(req.body.email);
-
-  // ✅ CHUẨN HÓA
-  res.json({
+  res.status(httpStatus.OK).json({
     success: true,
     message: "Đã gửi lại mã xác thực vào email",
   });
 });
+
 // 10. Forgot Password
 export const forgotPassword = catchAsync(
   async (req: Request, res: Response) => {
     await AuthService.forgotPassword(req.body.email);
-    res.json({
+    res.status(httpStatus.OK).json({
       success: true,
       message: "Vui lòng kiểm tra email để đặt lại mật khẩu.",
     });
   }
 );
+
 // 11. Reset Password
 export const resetPassword = catchAsync(async (req: Request, res: Response) => {
-  // Token lấy từ URL params
-  await AuthService.resetPassword(req.params.token, req.body.password);
-  res.json({
+  // Lưu ý: req.body.newPassword phải khớp với validation schema
+  await AuthService.resetPassword(
+    req.body.token || req.params.token,
+    req.body.newPassword
+  );
+
+  res.status(httpStatus.OK).json({
     success: true,
     message: "Đổi mật khẩu thành công. Vui lòng đăng nhập lại.",
   });

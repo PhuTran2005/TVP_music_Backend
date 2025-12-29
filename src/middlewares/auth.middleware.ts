@@ -37,7 +37,9 @@ export const protect = catchAsync(
     try {
       const decoded: any = jwt.verify(token, process.env.JWT_SECRET!);
 
-      const currentUser = await UserModel.findById(decoded.id); // Dùng UserModel
+      const currentUser = await UserModel.findById(decoded.id).populate(
+        "artistProfile"
+      ); // Dùng UserModel
       if (!currentUser) {
         return next(
           new ApiError(
@@ -46,7 +48,14 @@ export const protect = catchAsync(
           )
         );
       }
-
+      // 🛑 CHECK BANNED TẠI ĐÂY
+      if (!currentUser.isActive) {
+        return res.status(403).json({
+          success: false,
+          errorCode: "ACCOUNT_LOCKED", // <--- Frontend dựa vào cái này
+          message: "Tài khoản của bạn đã bị khóa.",
+        });
+      }
       // Gán user vào request
       // Lúc này TS hiểu req.user có kiểu là Express.User (cũng là IUser)
       req.user = currentUser;
@@ -86,7 +95,9 @@ export const optionalAuth = async (
 
   try {
     const decoded: any = jwt.verify(token, process.env.JWT_SECRET!);
-    const currentUser = await UserModel.findById(decoded.id);
+    const currentUser = await UserModel.findById(decoded.id).populate(
+      "artistProfile"
+    );
 
     // Nếu tìm thấy thì gán, không thì gán undefined
     // (TypeScript sẽ không báo lỗi nữa vì Express.User tương thích với IUser)

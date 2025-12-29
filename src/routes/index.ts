@@ -7,11 +7,15 @@ import playlistRoutes from "./playlist.route";
 import interactionRoutes from "./interaction.route";
 import searchRoutes from "./search.route";
 import genreRoutes from "./genre.route";
+import artistRoutes from "./artist.route";
+import dashboardRoutes from "./dashboard.route";
 
 const router = express.Router();
 
 router.use("/auth", authRoutes);
 router.use("/users", userRoutes);
+router.use("/artists", artistRoutes);
+router.use("/dashboard", dashboardRoutes);
 router.use("/tracks", trackRoutes);
 router.use("/albums", albumRoutes);
 router.use("/playlists", playlistRoutes);

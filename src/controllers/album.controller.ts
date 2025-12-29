@@ -1,56 +1,82 @@
 import { Request, Response } from "express";
+import httpStatus from "http-status";
 import catchAsync from "../utils/catchAsync";
-import AlbumService from "../services/album.service";
+import albumService from "../services/album.service"; // Import instance camelCase
 import { IUser } from "../models/User";
+import { AlbumFilterInput } from "../validations/album.validation";
 
+// 1. CREATE ALBUM
 export const createAlbum = catchAsync(async (req: Request, res: Response) => {
-  const album = await AlbumService.createAlbum(
+  const album = await albumService.createAlbum(
     req.user as IUser,
     req.body,
     req.file
   );
-  res.status(201).json({
+
+  res.status(httpStatus.CREATED).json({
     success: true,
     message: "Tạo Album thành công",
     data: album,
   });
 });
 
+// 2. GET LIST (Public)
 export const getAlbums = catchAsync(async (req: Request, res: Response) => {
-  const page = parseInt(req.query.page as string) || 1;
-  const limit = parseInt(req.query.limit as string) || 10;
-  const keyword = req.query.q as string;
-  const artistId = req.query.artistId as string;
-  const year = req.query.year ? parseInt(req.query.year as string) : undefined;
+  // Cast Type chuẩn từ Zod (req.query đã được validate & coerce bởi middleware)
+  const filter = req.query as unknown as AlbumFilterInput;
 
-  const result = await AlbumService.getAlbums({
-    page,
-    limit,
-    keyword,
-    artistId,
-    year,
+  const result = await albumService.getAlbums(filter);
+
+  res.status(httpStatus.OK).json({
+    success: true,
+    data: result,
   });
-  res.json({ success: true, data: result });
 });
 
+// 3. GET DETAIL (Aware of User context)
 export const getAlbumDetail = catchAsync(
   async (req: Request, res: Response) => {
-    const album = await AlbumService.getAlbumDetail(req.params.id);
-    res.json({ success: true, data: album });
+    // Nếu có optionalAuth, req.user sẽ có giá trị (hoặc undefined nếu guest)
+    const currentUser = req.user as IUser | undefined;
+
+    const currentUserId = currentUser ? currentUser._id.toString() : undefined;
+    const userRole = currentUser ? currentUser.role : undefined;
+
+    const album = await albumService.getAlbumDetail(
+      req.params.id,
+      currentUserId,
+      userRole
+    );
+
+    res.status(httpStatus.OK).json({
+      success: true,
+      data: album,
+    });
   }
 );
 
+// 4. UPDATE ALBUM
 export const updateAlbum = catchAsync(async (req: Request, res: Response) => {
-  const album = await AlbumService.updateAlbum(
+  const album = await albumService.updateAlbum(
     req.params.id,
     req.user as IUser,
     req.body,
     req.file
   );
-  res.json({ success: true, message: "Cập nhật thành công", data: album });
+
+  res.status(httpStatus.OK).json({
+    success: true,
+    message: "Cập nhật Album thành công",
+    data: album,
+  });
 });
 
+// 5. DELETE ALBUM
 export const deleteAlbum = catchAsync(async (req: Request, res: Response) => {
-  await AlbumService.deleteAlbum(req.params.id, req.user as IUser);
-  res.json({ success: true, message: "Đã xóa Album" });
+  await albumService.deleteAlbum(req.params.id, req.user as IUser);
+
+  res.status(httpStatus.OK).json({
+    success: true,
+    message: "Đã xóa Album",
+  });
 });

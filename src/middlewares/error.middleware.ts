@@ -1,6 +1,5 @@
 import { Request, Response, NextFunction } from "express";
 import ApiError from "../utils/ApiError";
-import logger from "../config/logger";
 import httpStatus from "http-status";
 
 export const errorHandler = (
@@ -9,24 +8,28 @@ export const errorHandler = (
   res: Response,
   next: NextFunction
 ) => {
-  let { statusCode, message } = err;
+  let { statusCode, message, errorCode } = err; // <-- Lấy thêm errorCode
 
-  if (process.env.NODE_ENV === "production" && !err.isOperational) {
-    statusCode = httpStatus.INTERNAL_SERVER_ERROR;
-    message = "Internal Server Error";
+  // Nếu lỗi không phải là ApiError (VD: Lỗi cú pháp code, lỗi mongo...), mặc định là 500
+  if (!(err instanceof ApiError)) {
+    statusCode = statusCode || httpStatus.INTERNAL_SERVER_ERROR;
+    message = message || "Internal Server Error";
   }
-
-  res.locals.errorMessage = err.message;
-
+  if (err.errorCode === "ACCOUNT_LOCKED" || err.message?.includes("khóa")) {
+    res.clearCookie("refreshToken"); // <--- THÊM DÒNG NÀY
+  }
   const response = {
-    code: statusCode || 500,
+    success: false, // Thêm cờ này cho chuẩn format
+    code: statusCode,
+    errorCode: errorCode, // <-- Trả về cho Frontend dùng (quan trọng)
     message,
     ...(process.env.NODE_ENV === "development" && { stack: err.stack }),
   };
 
+  // Log lỗi ra console nếu là dev
   if (process.env.NODE_ENV === "development") {
-    logger.error(err);
+    console.error("💥 ERROR:", err);
   }
 
-  res.status(statusCode || 500).json(response);
+  res.status(statusCode).json(response);
 };

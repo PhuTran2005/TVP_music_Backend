@@ -1,12 +1,35 @@
-export interface UpdateArtistDTO {
-  bio?: string;
-  genres?: string[]; // ["Pop", "Ballad"]
-  socialLinks?: string[]; // ["facebook.com/...", "instagram.com/..."]
-}
+import { z } from "zod";
+import {
+  createArtistSchema,
+  updateArtistSchema,
+  getArtistsSchema,
+} from "../validations/artist.validation";
 
-export interface ArtistFilterDTO {
-  page: number;
-  limit: number;
-  keyword?: string;
-  genres?: string; // Mảng ID
+// Input DTOs
+export type CreateArtistDTO = z.infer<typeof createArtistSchema>["body"];
+export type UpdateArtistDTO = z.infer<typeof updateArtistSchema>["body"];
+export type ArtistFilterDTO = z.infer<typeof getArtistsSchema>["query"];
+
+// Response DTO
+export interface ArtistResponseDTO {
+  _id: string;
+  name: string;
+  slug: string;
+  avatar: string;
+  coverImage: string;
+  bio?: string;
+
+  socialLinks?: {
+    facebook?: string;
+    instagram?: string;
+    twitter?: string;
+    website?: string;
+  };
+
+  // Stats (Counter Cache)
+  totalTracks: number;
+  totalAlbums: number;
+  followerCount: number;
+
+  isVerified: boolean;
 }

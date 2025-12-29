@@ -1,117 +1,179 @@
 import httpStatus from "http-status";
+import { Types } from "mongoose";
 import Track, { ITrack } from "../models/Track";
 import User, { IUser } from "../models/User";
+import Artist from "../models/Artist";
 import Album from "../models/Album";
+import Genre from "../models/Genre";
 import ApiError from "../utils/ApiError";
-import {
-  CreateTrackDTO,
-  TrackFilterDTO,
-  UpdateTrackDTO,
-} from "../dtos/track.dto";
 import { addTranscodeJob } from "../queue/producer";
 import { generateSafeSlug } from "../utils/slug";
-
+import { deleteFileFromCloud, deleteTrackFolder } from "../utils/cloudinary";
+import path from "path";
+import {
+  CreateTrackInput,
+  TrackFilterInput,
+  UpdateTrackInput,
+} from "../validations/track.validation";
+import { parseGenreIds, parseTags } from "../utils/helper";
+import {
+  deleteFolderFromB2,
+  deleteFromB2,
+  deleteFromCloudinary,
+} from "../utils/fileCleanup";
+type MulterS3File = Express.Multer.File & { location: string; key: string };
 class TrackService {
+  private getB2KeyFromUrl(url: string): string | null {
+    if (!url || !url.includes(process.env.B2_BUCKET_NAME as string))
+      return null;
+    const parts = url.split(`${process.env.B2_BUCKET_NAME}/`);
+    return parts.length > 1 ? parts[1] : null;
+  }
   /**
-   * 1. CREATE TRACK (Xử lý Admin vs Artist)
+   * 1. CREATE TRACK
+   * Logic: Upload -> Tạo DB -> Tăng Counter -> Đẩy Queue
    */
   async createTrack(
-    currentUser: IUser, // User đang thực hiện hành động
-    data: CreateTrackDTO,
+    currentUser: IUser,
+    data: CreateTrackInput,
     files: { [fieldname: string]: Express.Multer.File[] }
   ): Promise<ITrack> {
-    // --- A. XÁC ĐỊNH "CHỦ SỞ HỮU" BÀI HÁT ---
-    let targetArtistId = currentUser._id.toString();
+    // --- A. PERMISSION CHECK ---
+    let targetArtistId: Types.ObjectId;
 
-    if (currentUser.role === "admin" && data.artistId) {
-      // Nếu là Admin và có chỉ định artistId -> Upload hộ
-      const targetUser = await User.findById(data.artistId);
-      if (!targetUser)
-        throw new ApiError(
-          httpStatus.NOT_FOUND,
-          "Nghệ sĩ chỉ định không tồn tại"
-        );
-      if (targetUser.role !== "artist")
-        throw new ApiError(
-          httpStatus.BAD_REQUEST,
-          "User này không phải là Artist"
-        );
+    if (currentUser.role === "admin") {
+      if (!data.artistId)
+        throw new ApiError(httpStatus.BAD_REQUEST, "Admin phải chọn Artist");
+      targetArtistId = new Types.ObjectId(data.artistId);
+    } else {
+      const artist = await Artist.findOne({ user: currentUser._id });
+      if (!artist)
+        throw new ApiError(httpStatus.FORBIDDEN, "Bạn chưa có Profile Nghệ sĩ");
+      targetArtistId = artist._id as Types.ObjectId;
 
-      targetArtistId = data.artistId;
-    } else if (currentUser.role === "artist") {
-      // Nếu là Artist -> Bắt buộc là chính mình
-      targetArtistId = currentUser._id.toString();
-    }
-
-    // --- B. VALIDATE FILES ---
-    if (!files || !files["audio"] || files["audio"].length === 0) {
-      throw new ApiError(httpStatus.BAD_REQUEST, "Vui lòng upload file nhạc");
-    }
-    const audioFile = files["audio"][0];
-
-    // --- C. XỬ LÝ ẢNH BÌA ---
-    let coverImageUrl = "";
-
-    // Ưu tiên 1: Ảnh upload kèm
-    if (files["coverImage"] && files["coverImage"].length > 0) {
-      coverImageUrl = files["coverImage"][0].path;
-    }
-    // Ưu tiên 2: Ảnh của Album
-    else if (data.albumId) {
-      const album = await Album.findById(data.albumId);
-      if (!album)
-        throw new ApiError(httpStatus.NOT_FOUND, "Album không tồn tại");
-
-      // Album phải thuộc về Artist sở hữu bài hát
-      if (album.artist.toString() !== targetArtistId) {
+      if (data.artistId && data.artistId !== artist._id.toString()) {
         throw new ApiError(
           httpStatus.FORBIDDEN,
-          "Album không thuộc về nghệ sĩ này"
+          "Không có quyền upload cho Artist này"
         );
       }
-      coverImageUrl = album.coverImage || "";
-    }
-    // Ưu tiên 3: Avatar của Artist sở hữu
-    else {
-      const artistOwner = await User.findById(targetArtistId);
-      coverImageUrl = artistOwner?.avatar || "";
     }
 
-    // --- D. TẠO & LƯU ---
-    const slug = await generateSafeSlug(Track, data.title);
-    let genreIds = [];
-    if (data.genres) {
-      // Nếu gửi dạng "['id1', 'id2']" -> Parse ra
-      genreIds =
-        typeof data.genres === "string" ? JSON.parse(data.genres) : data.genres;
+    if (!files["audio"]?.[0]) {
+      throw new ApiError(httpStatus.BAD_REQUEST, "Thiếu file Audio");
     }
+
+    // --- B. PREPARE DATA ---
+    const audioFile = files["audio"][0] as MulterS3File;
+    const duration = Number(data.duration) || 0;
+
+    // Lấy URL Cover (Ưu tiên file upload, nếu không thì lấy từ Album)
+    let coverImageUrl = "";
+    if (files["coverImage"]?.[0]) {
+      const coverFile = files["coverImage"][0] as MulterS3File;
+      coverImageUrl = coverFile.location; // URL B2
+    } else if (data.albumId) {
+      const album = await Album.findById(data.albumId);
+      if (album) coverImageUrl = album.coverImage;
+    }
+
+    const genreIds = parseGenreIds(data.genreIds);
+    const featuringArtists = parseGenreIds(data.featuringArtistIds);
+    const tags = parseTags(data.tags);
+    const slug = await generateSafeSlug(Track, data.title);
+
+    // --- C. CREATE RECORD ---
     const track = await Track.create({
+      // Basic
       title: data.title,
       slug,
-      artist: targetArtistId, // Lưu ID người sở hữu (ko phải người upload nếu là admin)
-      album: data.albumId || undefined,
-      genres: genreIds,
       description: data.description,
-      originalUrl: audioFile.path,
+
+      // Relations
+      artist: targetArtistId,
+      featuringArtists,
+      uploader: currentUser._id,
+      album: data.albumId ? new Types.ObjectId(data.albumId) : null,
+      genres: genreIds,
+
+      // Media (URL B2)
+      trackUrl: audioFile.location,
       coverImage: coverImageUrl,
+
+      // Metadata
+      trackNumber: Number(data.trackNumber) || 1,
+      diskNumber: Number(data.diskNumber) || 1,
+      releaseDate: data.releaseDate ? new Date(data.releaseDate) : new Date(),
+      isExplicit: String(data.isExplicit) === "true",
+      copyright: data.copyright,
+      isrc: data.isrc,
+      lyrics: data.lyrics,
+      tags: tags,
+
+      // Tech Specs
+      duration: duration,
+      fileSize: audioFile.size,
+      format: audioFile.mimetype.split("/")[1] || "mp3",
+
+      // Status
       status: "pending",
-      isPublic: data.isPublic === "true",
-      duration: 0,
+      isPublic: String(data.isPublic) === "true",
+
       playCount: 0,
+      likeCount: 0,
     });
 
-    // --- E. TRANSCODE QUEUE ---
+    // --- D. UPDATE COUNTERS ---
+    try {
+      const promises: Promise<any>[] = [];
+      promises.push(
+        Artist.findByIdAndUpdate(targetArtistId, { $inc: { totalTracks: 1 } })
+      );
+
+      if (genreIds.length > 0) {
+        promises.push(
+          Genre.updateMany(
+            { _id: { $in: genreIds } },
+            { $inc: { trackCount: 1 } }
+          )
+        );
+      }
+      if (data.albumId && Types.ObjectId.isValid(data.albumId)) {
+        promises.push(
+          Album.findByIdAndUpdate(data.albumId, {
+            $inc: { totalTracks: 1, totalDuration: duration },
+          })
+        );
+      }
+      await Promise.all(promises);
+    } catch (err) {
+      console.error("⚠️ Counter update failed:", err);
+    }
+
+    // --- E. START QUEUE (Transcoding) ---
     try {
       await addTranscodeJob({
         trackId: track._id.toString(),
-        fileUrl: track.originalUrl,
+        fileUrl: track.trackUrl, // URL B2 gốc
         fileName: track.title,
+        duration: duration,
       });
     } catch (error) {
+      console.error("❌ Queue Error. Rolling back...", error);
+
+      // Rollback: Xóa file audio trên B2
+      if (audioFile.key) await deleteFromB2(audioFile.key);
+
+      // Rollback: Xóa cover nếu vừa upload lên B2
+      if (files["coverImage"]?.[0]) {
+        const coverFile = files["coverImage"][0] as MulterS3File;
+        if (coverFile.key) await deleteFromB2(coverFile.key);
+      }
+
       await Track.findByIdAndDelete(track._id);
       throw new ApiError(
         httpStatus.INTERNAL_SERVER_ERROR,
-        "Lỗi hệ thống queue"
+        "Lỗi hệ thống xử lý nhạc"
       );
     }
 
@@ -120,53 +182,151 @@ class TrackService {
 
   /**
    * 2. UPDATE TRACK
-   * Logic: Chỉ chủ sở hữu hoặc Admin mới được sửa
    */
   async updateTrack(
     trackId: string,
     currentUser: IUser,
-    data: UpdateTrackDTO,
-    file?: Express.Multer.File // Ảnh bìa mới (nếu có)
+    data: UpdateTrackInput,
+    files: { [fieldname: string]: Express.Multer.File[] }
   ) {
     const track = await Track.findById(trackId);
     if (!track)
-      throw new ApiError(httpStatus.NOT_FOUND, "Bài hát không tồn tại");
+      throw new ApiError(httpStatus.NOT_FOUND, "Không tìm thấy bài hát");
 
-    // Check quyền: Admin HOẶC Chính chủ
-    if (
-      currentUser.role !== "admin" &&
-      track.artist.toString() !== currentUser._id.toString()
-    ) {
-      throw new ApiError(
-        httpStatus.FORBIDDEN,
-        "Bạn không có quyền chỉnh sửa bài hát này"
-      );
+    // Check quyền
+    const isOwner = track.uploader.toString() === currentUser._id.toString();
+    if (currentUser.role !== "admin" && !isOwner) {
+      throw new ApiError(httpStatus.FORBIDDEN, "Không có quyền chỉnh sửa");
     }
 
-    // Update fields
-    if (data.title) {
-      track.title = data.title;
-      // Tùy chọn: Có update slug không? Thường là không để giữ SEO
-      // track.slug = await generateSafeSlug(Track, data.title);
-    }
+    // Snapshot cũ
+    const oldAlbumId = track.album?.toString();
+    const oldDuration = track.duration || 0;
+    const oldGenreIdsStr = track.genres.map((g) => g.toString());
 
-    let genreIds = [];
-    if (data.genres) {
-      // Nếu gửi dạng "['id1', 'id2']" -> Parse ra
-      genreIds =
-        typeof data.genres === "string" ? JSON.parse(data.genres) : data.genres;
-    }
-    if (data.genres) track.genres = genreIds;
+    // --- A. UPDATE INFO ---
+    if (data.title) track.title = data.title;
     if (data.description) track.description = data.description;
-    if (data.isPublic !== undefined) track.isPublic = data.isPublic === "true";
-    if (data.albumId) {
-      // Logic check album owner...
-      track.album = data.albumId as any;
+
+    // New Fields Update
+    if (data.trackNumber) track.trackNumber = Number(data.trackNumber);
+    if (data.diskNumber) track.diskNumber = Number(data.diskNumber);
+    if (data.releaseDate) track.releaseDate = new Date(data.releaseDate);
+    if (data.isExplicit !== undefined)
+      track.isExplicit = String(data.isExplicit) === "true";
+    if (data.copyright) track.copyright = data.copyright;
+    if (data.isrc) track.isrc = data.isrc;
+    if (data.lyrics) track.lyrics = data.lyrics;
+    if (data.tags) track.tags = parseTags(data.tags);
+
+    if (data.isPublic !== undefined) {
+      track.isPublic = String(data.isPublic) === "true";
     }
 
-    // Update Cover Image
-    if (file) {
-      track.coverImage = file.path;
+    const newDuration = data.duration ? Number(data.duration) : oldDuration;
+    track.duration = newDuration;
+
+    if (data.featuringArtistIds) {
+      track.featuringArtists = parseGenreIds(data.featuringArtistIds);
+    }
+
+    // --- B. GENRE SYNC ---
+    if (data.genreIds) {
+      const newGenreIds = parseGenreIds(data.genreIds);
+      const newGenreIdsStr = newGenreIds.map((id) => id.toString());
+
+      const addedGenres = newGenreIdsStr.filter(
+        (id) => !oldGenreIdsStr.includes(id)
+      );
+      const removedGenres = oldGenreIdsStr.filter(
+        (id) => !newGenreIdsStr.includes(id)
+      );
+
+      if (addedGenres.length > 0) {
+        await Genre.updateMany(
+          { _id: { $in: addedGenres } },
+          { $inc: { trackCount: 1 } }
+        );
+      }
+      if (removedGenres.length > 0) {
+        await Genre.updateMany(
+          { _id: { $in: removedGenres } },
+          { $inc: { trackCount: -1 } }
+        );
+      }
+      track.genres = newGenreIds;
+    }
+
+    // --- C. AUDIO FILE CHANGE ---
+    const audioFile = files["audio"]?.[0] as MulterS3File;
+    if (audioFile) {
+      // 1. Xóa file audio gốc cũ (B2)
+      const oldAudioKey = this.getB2KeyFromUrl(track.trackUrl);
+      if (oldAudioKey) await deleteFromB2(oldAudioKey);
+
+      // 2. Xóa folder HLS cũ (B2) - Folder: hls/<trackId>
+      await deleteFolderFromB2(`hls/${track._id}`);
+
+      // 3. Cập nhật thông tin mới
+      track.trackUrl = audioFile.location;
+      track.status = "pending";
+      track.hlsUrl = ""; // Reset HLS
+      track.fileSize = audioFile.size;
+      track.format = audioFile.mimetype.split("/")[1] || "mp3";
+
+      // 4. Trigger Re-transcode
+      addTranscodeJob({
+        trackId: track._id.toString(),
+        fileUrl: track.trackUrl,
+        fileName: track.title,
+        duration: newDuration,
+      }).catch((err) => console.error("Re-transcode failed", err));
+    }
+
+    const coverFile = files["coverImage"]?.[0] as MulterS3File;
+    if (coverFile) {
+      // Xóa ảnh cũ
+      if (track.coverImage) {
+        if (track.coverImage.includes("cloudinary")) {
+          // Nếu ảnh cũ là Cloudinary -> Xóa Cloudinary
+          await deleteFromCloudinary(track.coverImage);
+        } else {
+          // Nếu ảnh cũ là B2 -> Xóa B2
+          const oldCoverKey = this.getB2KeyFromUrl(track.coverImage);
+          if (oldCoverKey) await deleteFromB2(oldCoverKey);
+        }
+      }
+      track.coverImage = coverFile.location;
+    }
+
+    // --- E. ALBUM SYNC ---
+    if (data.albumId !== undefined) {
+      const newAlbumId = data.albumId === "" ? null : data.albumId;
+
+      if (newAlbumId !== oldAlbumId) {
+        // Rời Album cũ
+        if (oldAlbumId) {
+          await Album.findByIdAndUpdate(oldAlbumId, {
+            $inc: { totalTracks: -1, totalDuration: -oldDuration },
+          });
+        }
+        // Vào Album mới
+        if (newAlbumId) {
+          await Album.findByIdAndUpdate(newAlbumId, {
+            $inc: { totalTracks: 1, totalDuration: newDuration },
+          });
+          track.album = new Types.ObjectId(newAlbumId);
+        } else {
+          track.album = null; // Single
+        }
+      }
+      // Album không đổi nhưng Duration thay đổi
+      else if (newAlbumId && newDuration !== oldDuration) {
+        const diff = newDuration - oldDuration;
+        await Album.findByIdAndUpdate(newAlbumId, {
+          $inc: { totalDuration: diff },
+        });
+      }
     }
 
     await track.save();
@@ -178,101 +338,144 @@ class TrackService {
    */
   async deleteTrack(trackId: string, currentUser: IUser) {
     const track = await Track.findById(trackId);
-    if (!track)
-      throw new ApiError(httpStatus.NOT_FOUND, "Bài hát không tồn tại");
+    if (!track) throw new ApiError(httpStatus.NOT_FOUND, "Not found");
 
-    // Check quyền
-    if (
-      currentUser.role !== "admin" &&
-      track.artist.toString() !== currentUser._id.toString()
-    ) {
-      throw new ApiError(
-        httpStatus.FORBIDDEN,
-        "Bạn không có quyền xóa bài hát này"
-      );
+    const isOwner = track.uploader.toString() === currentUser._id.toString();
+    if (currentUser.role !== "admin" && !isOwner) {
+      throw new ApiError(httpStatus.FORBIDDEN, "Không có quyền xóa");
     }
 
-    await track.deleteOne();
-    // TODO: Gửi event xóa file trên Cloudinary (Nâng cao)
+    // A. Xóa File Audio Gốc (B2)
+    const audioKey = this.getB2KeyFromUrl(track.trackUrl);
+    if (audioKey) await deleteFromB2(audioKey);
+
+    // B. Xóa Folder HLS (B2) - Quan trọng
+    await deleteFolderFromB2(`hls/${track._id}`);
+
+    // C. Xóa Cover Image
+    if (track.coverImage) {
+      if (track.coverImage.includes("cloudinary")) {
+        await deleteFromCloudinary(track.coverImage);
+      } else {
+        const coverKey = this.getB2KeyFromUrl(track.coverImage);
+        if (coverKey) await deleteFromB2(coverKey);
+      }
+    }
+
+    // D. Decrement Counters
+    await Promise.all([
+      Artist.findByIdAndUpdate(track.artist, { $inc: { totalTracks: -1 } }),
+      Genre.updateMany(
+        { _id: { $in: track.genres } },
+        { $inc: { trackCount: -1 } }
+      ),
+      track.album
+        ? Album.findByIdAndUpdate(track.album, {
+            $inc: { totalTracks: -1, totalDuration: -track.duration },
+          })
+        : Promise.resolve(),
+    ]);
+
+    // E. Soft Delete (Theo yêu cầu của bạn là dùng soft delete)
+    await Track.findByIdAndUpdate(trackId, { isDeleted: true });
 
     return true;
   }
 
-  // ... (Giữ nguyên getTracks và getTrackDetail cũ)
-
   /**
-   * 2. GET TRACKS (Kèm logic Like)
+   * 4. GET TRACKS (Advanced Filter)
    */
-  async getTracks(filter: TrackFilterDTO, userId?: string) {
-    const { page, limit, keyword, artistId, genre } = filter;
+  async getTracks(filter: TrackFilterInput, currentUser?: IUser) {
+    const { page, limit, keyword, artistId, albumId, genreId, status } = filter;
     const skip = (page - 1) * limit;
+    const query: any = { isDeleted: false }; // Mặc định không lấy bài đã xóa
 
-    // Chỉ lấy bài đã ready và public
-    const query: any = { status: "ready", isPublic: true };
+    // Logic Public/Private
+    if (currentUser?.role !== "admin") {
+      query.$or = [
+        { isPublic: true, status: "ready" }, // Khách xem Public
+        ...(currentUser ? [{ uploader: currentUser._id }] : []), // User xem bài của mình (kể cả pending)
+      ];
+    }
 
-    if (keyword) query.$text = { $search: keyword };
+    if (status) query.status = status;
+
+    if (keyword) {
+      // Tìm Title, Slug, Tags
+      query.$or = [
+        { title: { $regex: keyword, $options: "i" } },
+        { slug: { $regex: keyword, $options: "i" } },
+        { tags: { $regex: keyword, $options: "i" } },
+      ];
+    }
+
     if (artistId) query.artist = artistId;
-    if (genre) query.genre = genre;
+    if (albumId) query.album = albumId;
+    if (genreId) query.genres = genreId;
 
-    const tracksDocs = await Track.find(query)
-      .populate("artist", "fullName avatar") // Lấy tên hiển thị
-      .populate("album", "title coverImage slug")
-      .skip(skip)
-      .limit(limit)
-      .sort({ createdAt: -1 });
+    const [tracksDocs, total] = await Promise.all([
+      Track.find(query)
+        .populate("artist", "name avatar slug")
+        .populate("album", "title coverImage slug releaseDate")
+        .populate("genres", "name slug color")
+        .select("-lyrics -description") // Ẩn field nặng khi view list
+        .skip(skip)
+        .limit(limit)
+        .sort({ createdAt: -1 })
+        .lean(),
+      Track.countDocuments(query),
+    ]);
 
-    const total = await Track.countDocuments(query);
-
-    // Logic check isLiked
-    let likedSet = new Set<string>();
-    if (userId) {
-      const user = await User.findById(userId).select("likedTracks");
-      if (user) {
-        user.likedTracks.forEach((id) => likedSet.add(id.toString()));
-      }
+    // Check Liked
+    const likedSet = new Set<string>();
+    if (currentUser) {
+      const user = await User.findById(currentUser._id).select("likedTracks");
+      user?.likedTracks.forEach((id) => likedSet.add(id.toString()));
     }
 
     const tracks = tracksDocs.map((track) => ({
-      ...track.toObject(),
+      ...track,
       isLiked: likedSet.has(track._id.toString()),
     }));
 
     return {
-      tracks,
-      total,
-      page,
-      totalPages: Math.ceil(total / limit),
+      data: tracks,
+      meta: {
+        totalItems: total,
+        page: Number(page),
+        pageSize: Number(limit),
+        totalPages: Math.ceil(total / Number(limit)),
+      },
     };
   }
 
   /**
-   * 3. GET DETAIL
+   * 5. GET DETAIL
    */
   async getTrackById(slugOrId: string, userId?: string) {
-    // Hỗ trợ tìm bằng cả ID và Slug
-    const isId = slugOrId.match(/^[0-9a-fA-F]{24}$/);
+    const isId = Types.ObjectId.isValid(slugOrId);
     const query = isId ? { _id: slugOrId } : { slug: slugOrId };
 
-    const trackDoc = await Track.findOne(query)
-      .populate("artist", "fullName avatar bio")
-      .populate("album", "title coverImage releaseDate");
+    const track = await Track.findOne({ ...query, isDeleted: false })
+      .populate("artist", "name avatar slug bio totalFollowers")
+      .populate("featuringArtists", "name slug avatar") // Thêm Feat
+      .populate("album", "title coverImage releaseYear slug")
+      .populate("genres", "name slug color");
 
-    if (!trackDoc) {
-      throw new ApiError(httpStatus.NOT_FOUND, "Track not found");
-    }
+    if (!track) throw new ApiError(httpStatus.NOT_FOUND, "Track not found");
 
     let isLiked = false;
     if (userId) {
-      const user = await User.findById(userId);
-      if (user && user.likedTracks.includes(trackDoc._id as any)) {
+      const user = await User.findById(userId).select("likedTracks");
+      if (user?.likedTracks.includes(track._id as any)) {
         isLiked = true;
       }
     }
 
-    return {
-      ...trackDoc.toObject(),
-      isLiked,
-    };
+    // Tăng PlayCount (Có thể tách API riêng nếu muốn chính xác hơn)
+    // await Track.findByIdAndUpdate(track._id, { $inc: { playCount: 1 } });
+
+    return { ...track.toObject(), isLiked };
   }
 }
 

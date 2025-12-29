@@ -1,26 +1,32 @@
-export interface CreateAlbumDTO {
+import { z } from "zod";
+import {
+  createAlbumSchema,
+  updateAlbumSchema,
+  getAlbumsSchema,
+} from "../validations/album.validation";
+
+// Input DTOs
+export type CreateAlbumDTO = z.infer<typeof createAlbumSchema>["body"];
+export type UpdateAlbumDTO = z.infer<typeof updateAlbumSchema>["body"];
+export type AlbumFilterDTO = z.infer<typeof getAlbumsSchema>["query"];
+
+// Response DTO
+export interface AlbumResponseDTO {
+  _id: string;
   title: string;
-  description?: string;
-  releaseDate?: string; // Dạng ISO Date string
-  type?: "album" | "single" | "ep";
-  genres?: string[];
-  // Admin có thể tạo hộ Artist
-  artistId?: string;
-}
+  slug: string;
+  type: "album" | "single" | "ep";
 
-export interface UpdateAlbumDTO {
-  title?: string;
-  description?: string;
-  releaseDate?: string;
-  type?: "album" | "single" | "ep";
-  genres?: string[];
-  isPublic?: string; // 'true' | 'false'
-}
+  artist: {
+    _id: string;
+    name: string;
+    avatar: string;
+  };
 
-export interface AlbumFilterDTO {
-  page: number;
-  limit: number;
-  keyword?: string;
-  artistId?: string;
-  year?: number;
+  coverImage: string;
+  releaseDate: Date;
+  releaseYear: number;
+
+  totalTracks: number;
+  totalDuration: number;
 }

@@ -1,69 +1,83 @@
 import { Request, Response } from "express";
 import httpStatus from "http-status";
 import catchAsync from "../utils/catchAsync";
-import sendResponse from "../utils/response";
-import TrackService from "../services/track.service";
+import trackService from "../services/track.service";
 import { IUser } from "../models/User";
+import {
+  CreateTrackInput,
+  UpdateTrackInput,
+  TrackFilterInput,
+} from "../validations/track.validation";
 
-// 1. Create
+// 1. UPLOAD TRACK
 export const uploadTrack = catchAsync(async (req: Request, res: Response) => {
+  // Cast Type Multer Files
+  // Lưu ý: TrackService sẽ tự cast sang MulterS3File để lấy .location
   const files = req.files as { [fieldname: string]: Express.Multer.File[] };
 
-  // Truyền cả object user vào service để check role
-  const track = await TrackService.createTrack(
+  // Cast Type Body từ Zod Schema (An toàn tuyệt đối nhờ middleware validate)
+  const body = req.body as CreateTrackInput;
+
+  const track = await trackService.createTrack(req.user as IUser, body, files);
+
+  res.status(httpStatus.CREATED).json({
+    success: true,
+    message: "Upload bài hát thành công, đang xử lý (Transcoding)...",
+    data: track,
+  });
+});
+
+// 2. UPDATE TRACK
+export const updateTrack = catchAsync(async (req: Request, res: Response) => {
+  const files = req.files as { [fieldname: string]: Express.Multer.File[] };
+  const body = req.body as UpdateTrackInput;
+
+  const track = await trackService.updateTrack(
+    req.params.id,
     req.user as IUser,
-    req.body,
+    body,
     files
   );
 
-  sendResponse(res, httpStatus.CREATED, "Upload thành công", track);
+  res.status(httpStatus.OK).json({
+    success: true,
+    message: "Cập nhật bài hát thành công",
+    data: track,
+  });
 });
 
-// 2. Update
-export const updateTrack = catchAsync(async (req: Request, res: Response) => {
-  const files = req.files as { [fieldname: string]: Express.Multer.File[] };
-  const coverFile = files?.["coverImage"]?.[0]; // Lấy ảnh nếu có
-
-  const track = await TrackService.updateTrack(
-    req.params.id,
-    req.user as IUser,
-    req.body,
-    coverFile
-  );
-
-  sendResponse(res, httpStatus.OK, "Cập nhật thành công", track);
-});
-
-// 3. Delete
+// 3. DELETE TRACK
 export const deleteTrack = catchAsync(async (req: Request, res: Response) => {
-  await TrackService.deleteTrack(req.params.id, req.user as IUser);
-  sendResponse(res, httpStatus.OK, "Đã xóa bài hát");
+  await trackService.deleteTrack(req.params.id, req.user as IUser);
+
+  res.status(httpStatus.OK).json({
+    success: true,
+    message: "Đã xóa bài hát và dọn dẹp file trên hệ thống",
+  });
 });
 
-// 2. Get All
+// 4. GET LIST (Filter & Search)
 export const getTracks = catchAsync(async (req: Request, res: Response) => {
-  const page = parseInt(req.query.page as string) || 1;
-  const limit = parseInt(req.query.limit as string) || 10;
-  const keyword = req.query.q as string;
-  const artistId = req.query.artistId as string;
-  const genre = req.query.genre as string;
+  const filters = req.query as unknown as TrackFilterInput;
+  const currentUser = req.user ? (req.user as IUser) : undefined;
 
-  const userId = req.user ? req.user._id.toString() : undefined;
+  const result = await trackService.getTracks(filters, currentUser);
 
-  const result = await TrackService.getTracks(
-    { page, limit, keyword, artistId, genre },
-    userId
-  );
-
-  sendResponse(res, httpStatus.OK, "Success", result);
+  res.status(httpStatus.OK).json({
+    success: true,
+    data: result,
+  });
 });
 
-// 3. Get Detail
+// 5. GET DETAIL
 export const getTrackDetail = catchAsync(
   async (req: Request, res: Response) => {
-    const userId = req.user ? req.user._id.toString() : undefined;
-    const track = await TrackService.getTrackById(req.params.id, userId);
+    const userId = req.user ? (req.user as IUser)._id.toString() : undefined;
+    const track = await trackService.getTrackById(req.params.id, userId);
 
-    sendResponse(res, httpStatus.OK, "Success", track);
+    res.status(httpStatus.OK).json({
+      success: true,
+      data: track,
+    });
   }
 );

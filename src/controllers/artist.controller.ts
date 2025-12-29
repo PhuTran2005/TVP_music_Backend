@@ -1,64 +1,129 @@
 import { Request, Response } from "express";
+import httpStatus from "http-status";
 import catchAsync from "../utils/catchAsync";
-import ArtistService from "../services/artist.service";
+import artistService from "../services/artist.service"; // Instance service
+import Artist from "../models/Artist";
+import ApiError from "../utils/ApiError";
 import { IUser } from "../models/User";
+import { ArtistFilterInput } from "../validations/artist.validation";
 
-// Public: Lấy danh sách
+// 1. PUBLIC: GET LIST
 export const getArtists = catchAsync(async (req: Request, res: Response) => {
-  const page = parseInt(req.query.page as string) || 1;
-  const limit = parseInt(req.query.limit as string) || 10;
-  const keyword = req.query.q as string;
-  const genre = req.query.genre as string;
+  // Cast Type từ Zod Schema (Query params đã được validate)
+  const query = req.query as unknown as ArtistFilterInput;
 
-  const result = await ArtistService.getArtists({
-    page,
-    limit,
-    keyword,
-    genre,
+  const result = await artistService.getArtists(query);
+
+  res.status(httpStatus.OK).json({
+    success: true,
+    data: result,
   });
-  res.json({ success: true, data: result });
 });
 
-// Public: Lấy chi tiết (kèm trạng thái follow)
+// 2. PUBLIC: GET DETAIL
 export const getArtistDetail = catchAsync(
   async (req: Request, res: Response) => {
-    const currentUserId = req.user ? req.user._id.toString() : undefined;
-    const artist = await ArtistService.getArtistDetail(
+    const currentUserId = req.user
+      ? (req.user as IUser)._id.toString()
+      : undefined;
+
+    const result = await artistService.getArtistDetail(
       req.params.id,
       currentUserId
     );
 
-    res.json({ success: true, data: artist });
+    res.status(httpStatus.OK).json({
+      success: true,
+      data: result,
+    });
   }
 );
 
-// Protected: Artist tự sửa profile mình
-export const updateMyArtistProfile = catchAsync(
+// 3. ARTIST: GET MY PROFILE
+export const getMyProfile = catchAsync(async (req: Request, res: Response) => {
+  const artist = await Artist.findOne({ user: req.user!._id })
+    .populate("genres", "name slug")
+    .lean();
+
+  if (!artist) {
+    throw new ApiError(httpStatus.NOT_FOUND, "Bạn chưa có hồ sơ Nghệ sĩ");
+  }
+
+  res.status(httpStatus.OK).json({
+    success: true,
+    data: artist,
+  });
+});
+
+// 4. ARTIST: UPDATE SELF
+export const updateMyProfile = catchAsync(
   async (req: Request, res: Response) => {
+    // Cast Multer Fields
     const files = req.files as { [fieldname: string]: Express.Multer.File[] };
 
-    // Parsing mảng từ form-data (vì form-data gửi mảng dưới dạng string)
-    if (req.body.genres && typeof req.body.genres === "string") {
-      req.body.genres = JSON.parse(req.body.genres);
-    }
-    if (req.body.socialLinks && typeof req.body.socialLinks === "string") {
-      req.body.socialLinks = JSON.parse(req.body.socialLinks);
-    }
-
-    const artist = await ArtistService.updateArtistProfile(
+    const result = await artistService.updateMyProfile(
       req.user!._id.toString(),
       req.body,
       files
     );
 
-    res.json({ success: true, message: "Cập nhật thành công", data: artist });
+    res.status(httpStatus.OK).json({
+      success: true,
+      message: "Cập nhật hồ sơ thành công",
+      data: result,
+    });
   }
 );
 
-// Protected: Lấy info artist của chính mình
-export const getMeArtist = catchAsync(async (req: Request, res: Response) => {
-  const artist = await ArtistService.getMyArtistProfile(
-    req.user!._id.toString()
+// 5. ADMIN: CREATE
+export const createArtist = catchAsync(async (req: Request, res: Response) => {
+  const files = req.files as { [fieldname: string]: Express.Multer.File[] };
+
+  const result = await artistService.createArtistByAdmin(req.body, files);
+
+  res.status(httpStatus.CREATED).json({
+    success: true,
+    message: "Tạo nghệ sĩ thành công",
+    data: result,
+  });
+});
+
+// 6. ADMIN: UPDATE
+export const updateArtist = catchAsync(async (req: Request, res: Response) => {
+  const files = req.files as { [fieldname: string]: Express.Multer.File[] };
+
+  const result = await artistService.updateArtistByAdmin(
+    req.params.id,
+    req.body,
+    files
   );
-  res.json({ success: true, data: artist });
+
+  res.status(httpStatus.OK).json({
+    success: true,
+    message: "Cập nhật nghệ sĩ thành công",
+    data: result,
+  });
+});
+
+// 7. ADMIN: TOGGLE STATUS
+export const toggleStatus = catchAsync(async (req: Request, res: Response) => {
+  const result = await artistService.toggleStatus(req.params.id);
+
+  res.status(httpStatus.OK).json({
+    success: true,
+    message: result.isActive
+      ? "Đã kích hoạt nghệ sĩ"
+      : "Đã vô hiệu hóa nghệ sĩ",
+    data: result,
+  });
+});
+
+// 8. ADMIN: DELETE
+export const deleteArtist = catchAsync(async (req: Request, res: Response) => {
+  await artistService.deleteArtist(req.params.id);
+
+  res.status(httpStatus.OK).json({
+    success: true,
+    message: "Đã xóa nghệ sĩ vĩnh viễn",
+  });
 });

@@ -1,6 +1,10 @@
 import express from "express";
-import { search } from "../controllers/search.controller";
+import validate from "../middlewares/validate";
+import * as searchController from "../controllers/search.controller";
+import { searchSchema } from "../validations/search.schema";
 
 const router = express.Router();
-router.get("/", search); // GET /api/search?q=son tung
+
+router.get("/", validate(searchSchema), searchController.search);
+
 export default router;

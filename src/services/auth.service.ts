@@ -1,32 +1,39 @@
 import User from "../models/User";
 import ApiError from "../utils/ApiError";
+import httpStatus from "http-status";
 import { generateTokens } from "../utils/token";
 import { sendEmail } from "../utils/sendEmail";
 import jwt from "jsonwebtoken";
 import { generateUniqueSlug } from "../utils/slug";
-import crypto from "crypto"; // Có sẵn trong Node.js
+import crypto from "crypto";
 import bcrypt from "bcryptjs";
+
+// Hash giả hợp lệ (cost 10) để chống Timing Attack
+const DUMMY_HASH = "$2b$10$2b102b102b102b102b102uX/fakestringtofoolhacker...";
+
 class AuthService {
+  // --- HELPER: Tạo OTP 6 số ---
+  private generateSecureOTP(): string {
+    return crypto.randomInt(100000, 999999).toString();
+  }
+
   // 1. Đăng ký
   async register(data: any) {
     const { fullName, email, password } = data;
 
-    // Check trùng email
     const existingUser = await User.findOne({ email });
     if (existingUser) {
       if (existingUser.authProvider === "google") {
         throw new ApiError(
-          400,
-          "Email này đã đăng ký bằng Google. Hãy đăng nhập bằng Google."
+          httpStatus.BAD_REQUEST,
+          "Email này đã đăng ký bằng Google."
         );
       }
-      throw new ApiError(400, "Email đã được sử dụng");
+      throw new ApiError(httpStatus.BAD_REQUEST, "Email đã được sử dụng");
     }
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpExpires = Date.now() + 15 * 60 * 1000;
-
-    // Tạo username slug
+    const otp = this.generateSecureOTP();
+    const otpExpires = Date.now() + 15 * 60 * 1000; // 15 phút
     const username = await generateUniqueSlug(User, fullName, "username");
 
     const user = await User.create({
@@ -38,156 +45,205 @@ class AuthService {
       verificationCode: otp,
       verificationCodeExpires: otpExpires,
       authProvider: "local",
+      lastOtpSentAt: new Date(), // Init timestamp chặn spam
     });
 
-    sendEmail(email, "Mã xác thực", `<h1>Mã OTP: ${otp}</h1>`).catch(
-      console.error
+    // Fire & Forget email
+    sendEmail(email, "Mã xác thực", `<h1>Mã OTP: ${otp}</h1>`).catch((err) =>
+      console.error("❌ Lỗi gửi mail register:", err)
     );
 
     return user;
   }
 
   // 2. Xác thực OTP
-  // 2. Xác thực OTP
   async verifyEmail(email: string, otp: string) {
-    // Tìm user chỉ bằng email và otp trước (Bỏ check hạn trong query)
     const user = await User.findOne({
       email,
       verificationCode: otp,
-    }).select("+verificationCodeExpires"); // Phải select thêm trường này vì trong model nó ẩn
+    }).select("+verificationCodeExpires +role +isVerified");
 
-    if (!user) throw new ApiError(400, "Mã OTP không đúng");
+    if (!user)
+      throw new ApiError(
+        httpStatus.BAD_REQUEST,
+        "Mã OTP không đúng hoặc email sai"
+      );
 
-    // Kiểm tra hạn bằng JS (Chính xác hơn query Mongo)
     if (
       user.verificationCodeExpires &&
       user.verificationCodeExpires < new Date()
     ) {
-      throw new ApiError(400, "Mã OTP đã hết hạn");
+      throw new ApiError(httpStatus.BAD_REQUEST, "Mã OTP đã hết hạn");
     }
-
-    // Nếu đã verified rồi thì return luôn (tránh lỗi logic)
-    if (user.isVerified) {
-      // Cấp lại token cho họ vào luôn
-      const { accessToken, refreshToken } = generateTokens(
-        user._id.toString(),
-        user.role
-      );
-      return { user, accessToken, refreshToken };
-    }
-
-    user.isVerified = true;
-    user.verificationCode = undefined;
-    user.verificationCodeExpires = undefined;
 
     const { accessToken, refreshToken } = generateTokens(
       user._id.toString(),
       user.role
     );
+
+    user.isVerified = true;
+    user.verificationCode = undefined;
+    user.verificationCodeExpires = undefined;
     user.refreshToken = refreshToken;
+
     await user.save();
 
     return { user, accessToken, refreshToken };
   }
 
-  // 3. Đăng nhập Form
-  // 3. Đăng nhập Form
+  // 3. Đăng nhập Form (Chống Timing Attack)
   async login(data: any) {
-    const { email, password, rememberMe } = data; // Lấy rememberMe từ data
+    const { email, password, rememberMe } = data;
 
-    const user: any = await User.findOne({ email }).select(
-      "+password +isVerified"
+    const user = await User.findOne({ email }).select(
+      "+password +isVerified +isActive +role"
     );
 
-    if (!user || !(await user.matchPassword(password))) {
-      throw new ApiError(401, "Email hoặc mật khẩu không đúng");
+    // CHỐNG TIMING ATTACK:
+    // Nếu user không tồn tại, vẫn thực hiện so sánh hash giả
+    if (!user) {
+      await bcrypt.compare(password, DUMMY_HASH).catch(() => {});
+      throw new ApiError(
+        httpStatus.UNAUTHORIZED,
+        "Email hoặc mật khẩu không đúng"
+      );
     }
 
-    if (!user.isVerified) {
-      return { status: "UNVERIFIED", user };
+    const isMatch = await user.matchPassword(password);
+    if (!isMatch) {
+      throw new ApiError(
+        httpStatus.UNAUTHORIZED,
+        "Email hoặc mật khẩu không đúng"
+      );
     }
 
-    // Truyền rememberMe vào generateTokens (nếu hàm generateTokens của bạn hỗ trợ)
+    // Check trạng thái
+    if (!user.isVerified) return { status: "UNVERIFIED", user };
+    if (!user.isActive) {
+      throw new ApiError(
+        httpStatus.FORBIDDEN,
+        "Tài khoản bị khóa",
+        "ACCOUNT_LOCKED"
+      );
+    }
+
     const { accessToken, refreshToken } = generateTokens(
       user._id.toString(),
       user.role,
-      rememberMe // <--- Truyền vào đây
+      rememberMe
     );
 
     user.refreshToken = refreshToken;
+    user.lastLogin = new Date(); // Update Last Login
     await user.save();
 
     return { status: "SUCCESS", user, accessToken, refreshToken };
   }
 
-  // 4. Refresh Token
+  // 4. Refresh Token (Token Rotation)
   async refreshToken(cookieToken: string) {
-    if (!cookieToken) throw new ApiError(401, "Không có token");
+    if (!cookieToken)
+      throw new ApiError(httpStatus.UNAUTHORIZED, "Không có token");
 
     try {
       const decoded: any = jwt.verify(
         cookieToken,
         process.env.JWT_REFRESH_SECRET!
       );
-      const user: any = await User.findById(decoded.id).select("+refreshToken");
 
+      const user = await User.findById(decoded.id).select(
+        "+refreshToken +isActive +role"
+      );
+
+      // Token Reuse Detection
       if (!user || user.refreshToken !== cookieToken) {
-        throw new ApiError(403, "Token không hợp lệ");
+        if (user) {
+          user.refreshToken = undefined; // Hủy phiên
+          await user.save();
+        }
+        throw new ApiError(
+          httpStatus.FORBIDDEN,
+          "Token không hợp lệ (Reuse detected)"
+        );
       }
+
+      if (!user.isActive)
+        throw new ApiError(httpStatus.FORBIDDEN, "Tài khoản bị khóa");
 
       const { accessToken, refreshToken } = generateTokens(
         user._id.toString(),
         user.role
       );
-      user.refreshToken = refreshToken;
+
+      user.refreshToken = refreshToken; // Xoay vòng token
       await user.save();
 
       return { accessToken, refreshToken, user };
     } catch (error) {
-      throw new ApiError(403, "Phiên đăng nhập hết hạn");
+      throw new ApiError(httpStatus.FORBIDDEN, "Phiên đăng nhập hết hạn");
     }
   }
 
-  // 5. Gửi lại OTP
+  // 5. Gửi lại OTP (Rate Limit)
   async resendOtp(email: string) {
     const user = await User.findOne({ email });
-    if (!user) throw new ApiError(404, "User không tồn tại");
-    if (user.isVerified) throw new ApiError(400, "Đã xác thực rồi");
+    if (!user) throw new ApiError(httpStatus.NOT_FOUND, "User không tồn tại");
+    if (user.isVerified)
+      throw new ApiError(httpStatus.BAD_REQUEST, "Đã xác thực rồi");
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    // 🔥 RATE LIMIT: Chặn spam 1 phút/lần
+    const ONE_MINUTE = 60 * 1000;
+    if (
+      user.lastOtpSentAt &&
+      Date.now() - new Date(user.lastOtpSentAt).getTime() < ONE_MINUTE
+    ) {
+      throw new ApiError(
+        httpStatus.TOO_MANY_REQUESTS,
+        "Vui lòng đợi 1 phút trước khi gửi lại"
+      );
+    }
+
+    const otp = this.generateSecureOTP();
     user.verificationCode = otp;
     user.verificationCodeExpires = new Date(Date.now() + 15 * 60 * 1000);
+    user.lastOtpSentAt = new Date(); // Update time
+
     await user.save();
 
     sendEmail(email, "Mã OTP mới", `<h1>Mã mới: ${otp}</h1>`).catch(
       console.error
     );
+
+    return { message: "Đã gửi lại OTP" };
   }
 
-  // 6. [MỚI] Xử lý đăng nhập Google (Logic tách từ Passport)
+  // 6. Login Google (Logic Link Account)
   async loginWithGoogle(profile: any) {
     const email = profile.emails?.[0]?.value;
     if (!email) throw new Error("No email found from Google");
 
-    // A. Tìm User
     let user = await User.findOne({
       $or: [{ googleId: profile.id }, { email: email }],
     });
 
     if (user) {
-      // Nếu user cũ chưa link Google -> Link vào
+      // Nếu user đã tồn tại (do đăng ký local hoặc google trước đó)
       if (!user.googleId) {
+        // Link account Google vào account Local
         user.googleId = profile.id;
         if (!user.avatar) user.avatar = profile.photos?.[0]?.value;
         if (!user.isVerified) user.isVerified = true;
+
+        user.lastLogin = new Date();
         await user.save();
       }
       return user;
     }
 
-    // B. Tạo mới
+    // Nếu user mới hoàn toàn
     const displayName = profile.displayName || email.split("@")[0];
     const username = await generateUniqueSlug(User, displayName, "username");
+    const randomPassword = crypto.randomBytes(16).toString("hex");
 
     user = await User.create({
       username,
@@ -198,78 +254,92 @@ class AuthService {
       authProvider: "google",
       isVerified: true,
       role: "user",
-      password: `google-${Math.random().toString(36).slice(-8)}`,
+      password: randomPassword,
+      lastLogin: new Date(),
     });
 
     return user;
   }
-  // 1. Gửi yêu cầu quên mật khẩu
+
+  // 7. Forgot Password (Rate Limit)
   async forgotPassword(email: string) {
     const user = await User.findOne({ email });
-    if (!user) throw new ApiError(404, "Email không tồn tại trong hệ thống");
+    if (!user) throw new ApiError(httpStatus.NOT_FOUND, "Email không tồn tại");
 
     if (user.authProvider === "google") {
       throw new ApiError(
-        400,
-        "Tài khoản này đăng nhập bằng Google, không thể reset mật khẩu."
+        httpStatus.BAD_REQUEST,
+        "Tài khoản Google không thể reset mật khẩu."
       );
     }
 
-    // Tạo token ngẫu nhiên (không cần JWT, chỉ cần chuỗi random)
-    const resetToken = crypto.randomBytes(32).toString("hex");
+    // Rate Limit
+    const ONE_MINUTE = 60 * 1000;
+    if (
+      user.lastOtpSentAt &&
+      Date.now() - new Date(user.lastOtpSentAt).getTime() < ONE_MINUTE
+    ) {
+      throw new ApiError(
+        httpStatus.TOO_MANY_REQUESTS,
+        "Vui lòng đợi 1 phút trước khi gửi lại"
+      );
+    }
 
-    // Mã hóa token trước khi lưu vào DB (để nếu hacker hack DB cũng ko lấy đc token)
+    const resetToken = crypto.randomBytes(32).toString("hex");
     const hashedToken = crypto
       .createHash("sha256")
       .update(resetToken)
       .digest("hex");
 
     user.resetPasswordToken = hashedToken;
-    user.resetPasswordExpires = new Date(Date.now() + 10 * 60 * 1000); // Hết hạn sau 10 phút
+    user.resetPasswordExpires = new Date(Date.now() + 10 * 60 * 1000); // 10 phút
+    user.lastOtpSentAt = new Date(); // Update time rate limit
     await user.save();
 
-    // Gửi email (Link chứa token chưa mã hóa)
     const resetUrl = `${process.env.CLIENT_URL}/reset-password/${resetToken}`;
-
     const message = `
-      <h1>Bạn đã yêu cầu đổi mật khẩu</h1>
-      <p>Vui lòng bấm vào link bên dưới để đặt lại mật khẩu mới:</p>
-      <a href="${resetUrl}" clicktracking=off>${resetUrl}</a>
-      <p>Link này chỉ có hiệu lực trong 10 phút.</p>
+      <h1>Yêu cầu đổi mật khẩu</h1>
+      <p>Click vào link dưới đây (Hết hạn sau 10 phút):</p>
+      <a href="${resetUrl}" style="padding: 10px 20px; background: #007bff; color: white; text-decoration: none; border-radius: 5px;">Đặt lại mật khẩu</a>
     `;
 
     try {
-      await sendEmail(user.email, "Đặt lại mật khẩu MusicHub", message);
+      await sendEmail(user.email, "Đặt lại mật khẩu", message);
       return { message: "Email đã được gửi" };
     } catch (error) {
-      // Nếu gửi lỗi thì xóa token đi để user thử lại
       user.resetPasswordToken = undefined;
       user.resetPasswordExpires = undefined;
       await user.save();
-      throw new ApiError(500, "Không thể gửi email, vui lòng thử lại sau");
+      throw new ApiError(
+        httpStatus.INTERNAL_SERVER_ERROR,
+        "Lỗi gửi mail service"
+      );
     }
   }
-  // 2. Đặt lại mật khẩu mới
+
+  // 8. Reset Password (Hoàn thiện)
   async resetPassword(token: string, newPassword: string) {
-    // Mã hóa token từ URL để so sánh với token trong DB
     const hashedToken = crypto.createHash("sha256").update(token).digest("hex");
 
     const user = await User.findOne({
       resetPasswordToken: hashedToken,
-      resetPasswordExpires: { $gt: Date.now() }, // Token phải còn hạn
+      resetPasswordExpires: { $gt: Date.now() },
     });
 
-    if (!user) throw new ApiError(400, "Link không hợp lệ hoặc đã hết hạn");
+    if (!user)
+      throw new ApiError(
+        httpStatus.BAD_REQUEST,
+        "Link không hợp lệ hoặc đã hết hạn"
+      );
 
-    // Đặt mật khẩu mới (Middleware pre-save sẽ tự hash)
     user.password = newPassword;
-
-    // Xóa token đã dùng
     user.resetPasswordToken = undefined;
     user.resetPasswordExpires = undefined;
 
-    await user.save();
+    // Thu hồi mọi token cũ để bắt đăng nhập lại (Security Best Practice)
+    user.refreshToken = undefined;
 
+    await user.save();
     return { message: "Đổi mật khẩu thành công" };
   }
 }

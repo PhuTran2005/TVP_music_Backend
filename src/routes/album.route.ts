@@ -1,34 +1,57 @@
 import express from "express";
-import { protect, authorize } from "../middlewares/auth.middleware";
-import { uploadImage } from "../config/multer";
+import {
+  protect,
+  authorize,
+  optionalAuth,
+} from "../middlewares/auth.middleware";
+import validate from "../middlewares/validate";
 import * as albumController from "../controllers/album.controller";
+
+// Import Schemas
+import {
+  createAlbumSchema,
+  updateAlbumSchema,
+  getAlbumsSchema,
+} from "../validations/album.validation";
+import { uploadImages } from "../config/upload";
 
 const router = express.Router();
 
-// --- PUBLIC ---
-router.get("/", albumController.getAlbums);
-router.get("/:id", albumController.getAlbumDetail);
+// ==========================================
+// 🟢 PUBLIC / OPTIONAL AUTH ROUTES
+// ==========================================
 
-// --- PROTECTED ---
+// Get List (Có validate query params)
+router.get("/", validate(getAlbumsSchema), albumController.getAlbums);
+
+// Get Detail
+// 🔥 Cần optionalAuth để biết ai đang xem (check quyền Private Album)
+router.get("/:id", optionalAuth, albumController.getAlbumDetail);
+
+// ==========================================
+// 🔴 PROTECTED ROUTES (Artist & Admin)
+// ==========================================
 router.use(protect);
 
-// Create
+// Create Album
 router.post(
   "/",
-  authorize("artist", "admin"),
-  uploadImage.single("coverImage"),
+  authorize("artist", "admin"), // Chỉ Artist hoặc Admin
+  uploadImages.single("coverImage"),
+  validate(createAlbumSchema), // Validate Body sau khi Multer xử lý xong
   albumController.createAlbum
 );
 
-// Update
+// Update Album
 router.patch(
   "/:id",
   authorize("artist", "admin"),
-  uploadImage.single("coverImage"),
+  uploadImages.single("coverImage"),
+  validate(updateAlbumSchema),
   albumController.updateAlbum
 );
 
-// Delete
+// Delete Album
 router.delete(
   "/:id",
   authorize("artist", "admin"),

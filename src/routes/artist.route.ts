@@ -4,45 +4,70 @@ import {
   authorize,
   optionalAuth,
 } from "../middlewares/auth.middleware";
-import { uploadTrackFiles } from "../config/multer"; // Tận dụng middleware mixed hoặc tạo mới
+import validate from "../middlewares/validate";
 import * as artistController from "../controllers/artist.controller";
-import multer from "multer";
-import { CloudinaryStorage } from "multer-storage-cloudinary";
-import { v2 as cloudinary } from "cloudinary";
-import path from "path";
+
+// Import Schemas
+import {
+  createArtistSchema,
+  updateArtistSchema,
+  getArtistsSchema,
+} from "../validations/artist.validation";
+import { uploadArtistFiles } from "../config/upload";
 
 const router = express.Router();
 
-// Config Multer riêng cho Artist (Avatar + Cover)
-const artistStorage = new CloudinaryStorage({
-  cloudinary: cloudinary,
-  params: async (req, file) => {
-    return {
-      folder: "music-app-artists",
-      resource_type: "image",
-      public_id: `artist-${file.fieldname}-${Date.now()}`,
-    };
-  },
-});
-const uploadArtistImages = multer({ storage: artistStorage }).fields([
-  { name: "avatar", maxCount: 1 },
-  { name: "coverImage", maxCount: 1 },
-]);
+// ==========================================
+// 🟢 PUBLIC ROUTES
+// ==========================================
 
-// --- PUBLIC ---
-router.get("/", artistController.getArtists);
-router.get("/:id", optionalAuth, artistController.getArtistDetail); // id có thể là slug
+// Lấy danh sách (Có validate filter)
+router.get("/", validate(getArtistsSchema), artistController.getArtists);
 
-// --- PROTECTED ---
+// Xem chi tiết (Optional Auth để check Follow status)
+router.get("/:id", optionalAuth, artistController.getArtistDetail);
+
+// ==========================================
+// 🟠 PROTECTED ROUTES
+// ==========================================
 router.use(protect);
 
-// Artist tự quản lý
-router.get("/me/profile", authorize("artist"), artistController.getMeArtist);
+// --- 1. ARTIST SELF-MANAGEMENT (/me) ---
+// Route tĩnh phải đặt TRƯỚC route động /:id
+
+router.get("/me/profile", authorize("artist"), artistController.getMyProfile);
+
 router.patch(
   "/me/profile",
   authorize("artist"),
-  uploadArtistImages, // Upload Avatar & Cover
-  artistController.updateMyArtistProfile
+  uploadArtistFiles, // Dùng config fields mới
+  validate(updateArtistSchema), // Tái sử dụng schema update
+  artistController.updateMyProfile
 );
+
+// --- 2. ADMIN MANAGEMENT ---
+
+// Create
+router.post(
+  "/",
+  authorize("admin"),
+  uploadArtistFiles, // Upload ảnh trước -> Validate Body sau
+  validate(createArtistSchema),
+  artistController.createArtist
+);
+
+// Toggle Status
+router.patch("/:id/toggle", authorize("admin"), artistController.toggleStatus);
+
+// Update & Delete by ID
+router
+  .route("/:id")
+  .patch(
+    authorize("admin"),
+    uploadArtistFiles,
+    validate(updateArtistSchema),
+    artistController.updateArtist
+  )
+  .delete(authorize("admin"), artistController.deleteArtist);
 
 export default router;

@@ -1,38 +1,85 @@
 import express from "express";
 import { protect, optionalAuth } from "../middlewares/auth.middleware";
-import { uploadImage } from "../config/multer";
+import validate from "../middlewares/validate";
 import * as playlistController from "../controllers/playlist.controller";
+
+import {
+  createPlaylistSchema,
+  updatePlaylistSchema,
+  addTracksToPlaylistSchema,
+  getPlaylistsSchema,
+  removeTracksToPlaylistSchema,
+  // removeTrackSchema, // Nhớ tạo thêm schema này nếu cần check :trackId
+} from "../validations/playlist.validation";
+import { uploadImages } from "../config/upload";
 
 const router = express.Router();
 
-// --- PUBLIC (Có optional auth để check private playlist) ---
-router.get("/:id", optionalAuth, playlistController.getPlaylistDetail);
+// 1. SPECIFIC ROUTES
+router.get(
+  "/me/all",
+  protect,
+  (req, res, next) => {
+    req.query.userId = req.user!._id.toString();
+    next();
+  },
+  validate(getPlaylistsSchema),
+  playlistController.getPlaylists
+);
 
-// --- PROTECTED ---
-router.use(protect);
-
-// Create Playlist (Kèm ảnh bìa)
 router.post(
   "/",
-  uploadImage.single("coverImage"),
+  protect,
+  uploadImages.single("coverImage"),
+  validate(createPlaylistSchema),
   playlistController.createPlaylist
 );
 
-// Get Mine
-router.get("/me/all", playlistController.getMyPlaylists);
+router.get(
+  "/",
+  optionalAuth,
+  validate(getPlaylistsSchema),
+  playlistController.getPlaylists
+);
 
-// Update Playlist
+// 2. TRACK MANAGEMENT
+
+// Add Tracks (Batch)
+router.post(
+  "/:playlistId/tracks",
+  protect,
+  validate(addTracksToPlaylistSchema),
+  playlistController.addTracks
+);
+
+// 🔥 Remove Single Track (Fix cho khớp với Hook Frontend cũ)
+// URL: DELETE /api/playlists/:playlistId/tracks/:trackId
+router.delete(
+  "/:playlistId/tracks/:trackId",
+  protect,
+  validate(removeTracksToPlaylistSchema),
+  playlistController.removeTracks // Controller xử lý xóa 1 bài
+);
+
+// Remove Tracks (Batch - Optional nếu bạn muốn làm tính năng xóa nhiều bài cùng lúc)
+router.delete(
+  "/:playlistId/tracks",
+  protect,
+  validate(addTracksToPlaylistSchema),
+  playlistController.removeTracks
+);
+
+// 3. DYNAMIC ROUTES
+router.get("/:id", optionalAuth, playlistController.getPlaylistDetail);
+
 router.patch(
   "/:id",
-  uploadImage.single("coverImage"),
+  protect,
+  uploadImages.single("coverImage"),
+  validate(updatePlaylistSchema),
   playlistController.updatePlaylist
 );
 
-// Delete Playlist
-router.delete("/:id", playlistController.deletePlaylist);
-
-// Manage Tracks
-router.post("/:id/tracks", playlistController.addTrack); // Body: { trackId: "..." }
-router.delete("/:id/tracks/:trackId", playlistController.removeTrack);
+router.delete("/:id", protect, playlistController.deletePlaylist);
 
 export default router;
