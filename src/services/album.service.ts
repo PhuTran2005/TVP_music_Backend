@@ -170,10 +170,14 @@ class AlbumService {
           )
         );
       }
+      // 2. 🔥 FIX: Giảm count cho Genre bị gỡ (Thêm điều kiện $gt: 0)
       if (removedGenres.length > 0) {
         promises.push(
           Genre.updateMany(
-            { _id: { $in: removedGenres } },
+            {
+              _id: { $in: removedGenres },
+              albumCount: { $gt: 0 }, // Chỉ trừ nếu đang > 0
+            },
             { $inc: { albumCount: -1 } }
           )
         );
@@ -284,7 +288,10 @@ class AlbumService {
 
     if (album.genres && album.genres.length > 0) {
       await Genre.updateMany(
-        { _id: { $in: album.genres } },
+        {
+          _id: { $in: album.genres },
+          albumCount: { $gt: 0 }, // 🔥 FIX: Chỉ trừ nếu đang > 0
+        },
         { $inc: { albumCount: -1 } }
       );
     }
@@ -318,7 +325,16 @@ class AlbumService {
         match: { status: "ready" }, // Chỉ lấy bài đã xử lý xong
         select: "title slug duration coverImage playCount trackUrl isPublic",
         options: { sort: { trackNumber: 1, createdAt: 1 } },
-        populate: { path: "artist", select: "name" },
+        populate: [
+          {
+            path: "artist",
+            select: "name slug",
+          },
+          {
+            path: "album",
+            select: "title slug coverImage",
+          },
+        ],
       });
 
     if (!album) throw new ApiError(httpStatus.NOT_FOUND, "Album not found");

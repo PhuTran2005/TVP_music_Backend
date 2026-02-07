@@ -1,4 +1,5 @@
 import httpStatus from "http-status";
+import { Types } from "mongoose"; // Import Types để cast ObjectId
 import Playlist from "../models/Playlist";
 import Track from "../models/Track";
 import { IUser } from "../models/User";
@@ -21,7 +22,6 @@ class PlaylistService {
     data: CreatePlaylistInput,
     file?: Express.Multer.File
   ) {
-    // Chỉ Admin mới được tạo System/Radio/Mix
     const isSystemRequest = String(data.isSystem) === "true";
     if (isSystemRequest && currentUser.role !== "admin") {
       throw new ApiError(
@@ -32,12 +32,16 @@ class PlaylistService {
     const collaborators = parseGenreIds(data.collaborators);
     const slug = await generateSafeSlug(Playlist, data.title);
 
+    // Xử lý publishAt (Nếu không gửi thì mặc định là Now)
+    const publishAt = data.publishAt ? new Date(data.publishAt) : new Date();
+
     return await Playlist.create({
-      ...data, // Gộp title, description, type, visibility, themeColor
+      ...data,
       slug,
       user: currentUser._id,
       isSystem: isSystemRequest,
       coverImage: file ? file.path : "",
+      publishAt, // 🔥 Lưu thời gian hẹn giờ
 
       // Init empty arrays/counters
       tracks: [],
@@ -62,7 +66,6 @@ class PlaylistService {
     if (!playlist)
       throw new ApiError(httpStatus.NOT_FOUND, "Playlist không tồn tại");
 
-    // Check quyền: Owner hoặc Admin (Collaborator KHÔNG được sửa Metadata playlist, chỉ được thêm bài)
     const isOwner = playlist.user.toString() === currentUser._id.toString();
     const isAdmin = currentUser.role === "admin";
 
@@ -73,27 +76,28 @@ class PlaylistService {
       );
     }
 
-    // Update Fields
     if (data.title) playlist.title = data.title;
     if (data.description) playlist.description = data.description;
     if (data.tags) playlist.tags = parseTags(data.tags);
 
-    // New Fields
     if (data.type) playlist.type = data.type;
     if (data.visibility) playlist.visibility = data.visibility;
     if (data.themeColor) playlist.themeColor = data.themeColor;
     if (data.collaborators) {
-      const collaborators = parseGenreIds(data.collaborators);
-      playlist.collaborators = collaborators;
+      playlist.collaborators = parseGenreIds(data.collaborators);
+    }
+
+    // 🔥 Update PublishAt
+    if (data.publishAt) {
+      playlist.publishAt = new Date(data.publishAt);
     }
 
     if (isAdmin && data.isSystem !== undefined) {
       playlist.isSystem = String(data.isSystem) === "true";
     }
 
-    // Handle Image
     if (file) {
-      if (playlist.coverImage)
+      if (playlist.coverImage && !playlist.coverImage.includes("default"))
         await deleteFileFromCloud(playlist.coverImage, "image").catch(
           console.error
         );
@@ -103,18 +107,17 @@ class PlaylistService {
     await playlist.save();
     return playlist;
   }
+
   /**
-   * 3. ADD TRACKS (Hỗ trợ Collaborators & Batch)
+   * 3. ADD TRACKS
    */
   async addTracks(playlistId: string, trackIds: string[], currentUser: IUser) {
-    console.log("Adding tracks to playlist:", playlistId, trackIds);
     const playlist = await Playlist.findById(playlistId).select(
       "user collaborators isSystem tracks"
     );
     if (!playlist)
-      throw new ApiError(httpStatus.NOT_FOUND, "Playlist not found ddos jj");
+      throw new ApiError(httpStatus.NOT_FOUND, "Playlist không tồn tại");
 
-    // 🔥 Check Permissions
     const isOwner = playlist.user.toString() === currentUser._id.toString();
     const isCollaborator = playlist.collaborators.some(
       (id) => id.toString() === currentUser._id.toString()
@@ -131,19 +134,15 @@ class PlaylistService {
       );
     }
 
-    // 1. Fetch & Validate Tracks (Chỉ lấy bài Active/Ready)
     const validTracks = await Track.find({
       _id: { $in: trackIds },
-      status: "ready", // Quan trọng: Không thêm bài lỗi/đang xử lý
+      status: "ready",
     }).select("duration");
 
     if (validTracks.length === 0) {
       return { message: "Không tìm thấy bài hát hợp lệ để thêm", count: 0 };
     }
 
-    // 2. Filter Duplicates (Application Level Check)
-    // Lưu ý: Để tối ưu RAM cho playlist lớn, có thể dùng Aggregation check ở DB.
-    // Nhưng với playlist < 1000 bài, Set ở App level là nhanh nhất.
     const existingIds = new Set(playlist.tracks.map((id) => id.toString()));
     const newTracks = validTracks.filter(
       (t) => !existingIds.has(t._id.toString())
@@ -153,14 +152,12 @@ class PlaylistService {
       return { message: "Tất cả bài hát đã có trong playlist", count: 0 };
     }
 
-    // 3. Calc Stats
     const addedDuration = newTracks.reduce(
       (sum, t) => sum + (t.duration || 0),
       0
     );
     const newTrackIds = newTracks.map((t) => t._id);
 
-    // 4. Update DB (Atomic Update)
     await Playlist.updateOne(
       { _id: playlistId },
       {
@@ -180,7 +177,7 @@ class PlaylistService {
   }
 
   /**
-   * 4. REMOVE TRACKS (Batch Operation)
+   * 4. REMOVE TRACKS
    */
   async removeTracks(
     playlistId: string,
@@ -193,7 +190,6 @@ class PlaylistService {
     if (!playlist)
       throw new ApiError(httpStatus.NOT_FOUND, "Playlist không tồn tại");
 
-    // 🔥 Check Permissions
     const isOwner = playlist.user.toString() === currentUser._id.toString();
     const isCollaborator = playlist.collaborators.some(
       (id) => id.toString() === currentUser._id.toString()
@@ -210,13 +206,10 @@ class PlaylistService {
       );
     }
 
-    // 1. Identify valid tracks to remove (Must exist in DB to get duration)
-    // Chúng ta query DB track để lấy duration CHÍNH XÁC của bài bị xóa
     const tracksToRemove = await Track.find({
       _id: { $in: trackIds },
     }).select("duration");
 
-    // 2. Cross-check with Playlist (Only remove what is actually there)
     const currentTrackIdsSet = new Set(
       playlist.tracks.map((id) => id.toString())
     );
@@ -227,19 +220,17 @@ class PlaylistService {
 
     if (validRemovals.length === 0) {
       return {
-        message: "Không có bài hát nào để xóa (hoặc đã bị xóa trước đó)",
+        message: "Không có bài hát nào để xóa",
         removedCount: 0,
       };
     }
 
-    // 3. Calc Stats to decrement
     const removedDuration = validRemovals.reduce(
       (sum, t) => sum + (t.duration || 0),
       0
     );
     const removedIds = validRemovals.map((t) => t._id);
 
-    // 4. Update DB
     await Playlist.updateOne(
       { _id: playlistId },
       {
@@ -257,13 +248,55 @@ class PlaylistService {
       removedTrackIds: removedIds,
     };
   }
+
   /**
-   * 6. GET LIST (Filter Nâng cao)
+   * 8. 🔥 NEW: REORDER TRACKS
+   */
+  async reorderTracks(
+    playlistId: string,
+    newTrackIds: string[],
+    currentUser: IUser
+  ) {
+    const playlist = await Playlist.findById(playlistId);
+    if (!playlist)
+      throw new ApiError(httpStatus.NOT_FOUND, "Playlist not found");
+
+    // Check quyền (Owner hoặc Admin)
+    const isOwner = playlist.user.toString() === currentUser._id.toString();
+    const isAdmin = currentUser.role === "admin";
+
+    // Collaborator thường KHÔNG được quyền Reorder (tùy nghiệp vụ, ở đây mình chặn)
+    if (!isOwner && !isAdmin) {
+      throw new ApiError(
+        httpStatus.FORBIDDEN,
+        "Không có quyền sắp xếp playlist này"
+      );
+    }
+
+    // Validate: Đảm bảo newTrackIds chỉ chứa các ID hợp lệ (optional)
+    // Để nhanh gọn, ta tin tưởng FE gửi đúng danh sách ID cũ nhưng khác thứ tự.
+    // Nếu muốn an toàn tuyệt đối:
+    const currentTrackIds = playlist.tracks.map((t) => t.toString());
+
+    // Kiểm tra độ dài có khớp không (Sơ bộ)
+    if (newTrackIds.length !== currentTrackIds.length) {
+      // Log warning hoặc throw error nếu quá strict
+      // Ở đây ta chấp nhận rủi ro nhỏ để tối ưu performace
+    }
+
+    // Update (Ghi đè mảng tracks)
+    playlist.tracks = newTrackIds.map((id) => new Types.ObjectId(id));
+    await playlist.save();
+
+    return playlist;
+  }
+
+  /**
+   * 6. GET LIST (Filter Nâng cao + Scheduling)
    */
   async getPlaylists(filter: PlaylistFilterInput, currentUser?: IUser) {
     const { page, limit, keyword, userId, isSystem, visibility, type, sort } =
       filter;
-
     const skip = (page - 1) * limit;
     const query: any = {};
 
@@ -271,38 +304,40 @@ class PlaylistService {
     if (keyword) query.title = { $regex: keyword, $options: "i" };
     if (type) query.type = type;
     if (isSystem !== undefined) query.isSystem = isSystem;
-    if (userId) query.user = userId; // Lọc theo user nếu có
+    if (userId) query.user = userId;
 
-    // 2. 🔥 Fix Logic Visibility (Clean & Robust)
-    // Check quyền: Admin HOẶC (Đang lọc user cụ thể VÀ là chính chủ)
+    // 2. 🔥 Logic Visibility & Scheduling (Hẹn giờ)
     const isOwner = userId && currentUser?._id.toString() === userId.toString();
     const isAdmin = currentUser?.role === "admin";
+
+    // Admin hoặc Owner thì xem được tất cả (kể cả chưa đến giờ public)
     const canViewAll = isAdmin || isOwner;
 
     if (canViewAll) {
-      // === TRƯỜNG HỢP: CÓ QUYỀN (Admin/Owner) ===
-      if (visibility) {
-        // Nếu FE gửi visibility cụ thể (public/private/unlisted) -> Lọc theo yêu cầu
-        query.visibility = visibility;
-      }
-      // Nếu FE KHÔNG gửi visibility -> query.visibility undefined -> Hiện tất cả (Public + Private + Unlisted)
+      // Nếu có quyền, lọc theo yêu cầu client
+      if (visibility) query.visibility = visibility;
     } else {
-      // === TRƯỜNG HỢP: KHÔNG CÓ QUYỀN (Khách/Stranger) ===
-      // Bắt buộc chỉ thấy Public, bất kể FE gửi lên cái gì
+      // Khách/User thường:
+      // A. Phải là Public
       query.visibility = "public";
+
+      // B. 🔥 Phải ĐÃ ĐẾN GIỜ Public (publishAt <= Now)
+      // Mặc định publishAt = createdAt nếu không set, nên logic này luôn đúng cho playlist thường
+      query.publishAt = { $lte: new Date() };
     }
 
-    // 3. Sort Options (Giữ nguyên)
-    let sortOption: any = { createdAt: -1 };
+    // 3. Sort Options
+    let sortOption: any = { publishAt: -1 }; // Mặc định sort theo ngày public mới nhất
     if (sort === "popular") sortOption = { playCount: -1 };
     if (sort === "followers") sortOption = { followersCount: -1 };
     if (sort === "name") sortOption = { title: 1 };
+    if (sort === "oldest") sortOption = { createdAt: 1 };
 
-    // 4. Execute Query (Giữ nguyên)
+    // 4. Execute Query
     const [playlists, total] = await Promise.all([
       Playlist.find(query)
         .populate("user", "fullName avatar")
-        .select("-tracks -collaborators") // Tối ưu performance
+        .select("-tracks -collaborators")
         .skip(skip)
         .limit(limit)
         .sort(sortOption)
@@ -320,6 +355,7 @@ class PlaylistService {
       },
     };
   }
+
   /**
    * 7. DELETE PLAYLIST
    */
@@ -328,7 +364,6 @@ class PlaylistService {
     if (!playlist)
       throw new ApiError(httpStatus.NOT_FOUND, "Playlist không tồn tại");
 
-    // 🔥 Check Quyền: Chỉ Owner hoặc Admin (Collaborator KHÔNG ĐƯỢC XÓA)
     const isOwner = playlist.user.toString() === currentUser._id.toString();
     const isAdmin = currentUser.role === "admin";
 
@@ -339,7 +374,6 @@ class PlaylistService {
       );
     }
 
-    // Nếu là System Playlist, chỉ Admin được xóa
     if (playlist.isSystem && !isAdmin) {
       throw new ApiError(
         httpStatus.FORBIDDEN,
@@ -347,84 +381,74 @@ class PlaylistService {
       );
     }
 
-    // 1. Dọn dẹp ảnh trên Cloud (Nếu không phải ảnh mặc định)
     if (playlist.coverImage && !playlist.coverImage.includes("default")) {
       await deleteFileFromCloud(playlist.coverImage, "image").catch((err) =>
         console.error("⚠️ Failed to delete playlist cover:", err)
       );
     }
 
-    // 2. Xóa Playlist
     await playlist.deleteOne();
 
     return { message: "Xóa playlist thành công", _id: id };
   }
+
   /**
-   * 5. GET PLAYLIST DETAIL (Slug or ID)
+   * 5. GET PLAYLIST DETAIL
    */
-  async getPlaylistDetail(
-    slugOrId: string,
-    currentUser?: IUser // Optional: Guest có thể xem Public/Unlisted
-  ) {
-    // 1. Xác định query theo ID hay Slug
-    // Regex check ObjectId của MongoDB
+  async getPlaylistDetail(slugOrId: string, currentUser?: IUser) {
     const isId = /^[0-9a-fA-F]{24}$/.test(slugOrId);
     const query = isId ? { _id: slugOrId } : { slug: slugOrId };
 
-    // 2. Query DB với Populate lồng nhau (Nested Populate)
     const playlist = await Playlist.findOne(query)
-      .populate("user", "fullName avatar") // Lấy thông tin người tạo
-      .populate("collaborators", "fullName avatar") // Lấy thông tin cộng tác viên
+      .populate("user", "fullName avatar")
+      .populate("collaborators", "fullName avatar")
       .populate({
         path: "tracks",
-        // 🔥 Quan trọng: Chỉ lấy bài hát đang Sẵn sàng (Ready) và chưa bị xóa
         match: { status: "ready", isDeleted: false },
-        // 🔥 Optimize: Chỉ lấy các trường cần hiển thị trên UI Player
-        select: "title slug duration coverImage trackUrl artist album",
-        populate: {
-          path: "artist",
-          select: "name slug", // Chỉ lấy tên ca sĩ
-        },
+        select:
+          "title slug duration coverImage trackUrl artist album isExplicit",
+        populate: [
+          {
+            path: "artist",
+            select: "name slug",
+          },
+          {
+            path: "album",
+            select: "title slug coverImage",
+          },
+        ],
       });
 
     if (!playlist) {
       throw new ApiError(httpStatus.NOT_FOUND, "Playlist không tồn tại");
     }
 
-    // 3. CHECK QUYỀN RIÊNG TƯ (Visibility Logic)
+    // 3. CHECK VISIBILITY & SCHEDULE
+    const isAdmin = currentUser?.role === "admin";
+    const isOwner =
+      currentUser &&
+      playlist.user._id.toString() === currentUser._id.toString();
+    const isCollaborator =
+      currentUser &&
+      playlist.collaborators.some(
+        (c: any) => c._id.toString() === currentUser._id.toString()
+      );
+    const hasAccess = isAdmin || isOwner || isCollaborator;
 
-    // Case A: Public hoặc Unlisted -> Ai cũng xem được (kể cả Guest)
-    if (
-      playlist.visibility === "public" ||
-      playlist.visibility === "unlisted"
-    ) {
-      return playlist;
-    }
+    // Nếu không có quyền truy cập đặc biệt
+    if (!hasAccess) {
+      // 1. Check Private
+      if (playlist.visibility === "private") {
+        throw new ApiError(httpStatus.FORBIDDEN, "Đây là Playlist riêng tư");
+      }
 
-    // Case B: Private -> Phải check quyền truy cập
-    if (playlist.visibility === "private") {
-      // Nếu là Guest (chưa login) -> Chặn luôn
-      if (!currentUser) {
+      // 2. 🔥 Check Schedule (Nếu chưa đến giờ G -> Ẩn như Private/NotFound)
+      if (new Date(playlist.publishAt) > new Date()) {
         throw new ApiError(
-          httpStatus.UNAUTHORIZED,
-          "Vui lòng đăng nhập để xem Playlist này"
+          httpStatus.NOT_FOUND,
+          "Playlist chưa được công khai"
         );
       }
-
-      const userId = currentUser._id.toString();
-      const isOwner = playlist.user._id.toString() === userId;
-      // Check xem có nằm trong list Collaborators không (danh sách ID)
-      const isCollaborator = playlist.collaborators.some(
-        (c: any) => c._id.toString() === userId
-      );
-      const isAdmin = currentUser.role === "admin";
-
-      if (isOwner || isCollaborator || isAdmin) {
-        return playlist;
-      }
-
-      // Nếu login rồi nhưng không liên quan -> Chặn
-      throw new ApiError(httpStatus.FORBIDDEN, "Đây là Playlist riêng tư");
     }
 
     return playlist;

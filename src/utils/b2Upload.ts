@@ -1,6 +1,6 @@
 import fs from "fs";
 import { PutObjectCommand } from "@aws-sdk/client-s3";
-import { s3 } from "../config/upload"; // Import client S3 đã cấu hình ở bước trước
+import { s3 } from "../config/storage"; // Import client S3 đã cấu hình ở bước trước
 import dotenv from "dotenv";
 
 dotenv.config();

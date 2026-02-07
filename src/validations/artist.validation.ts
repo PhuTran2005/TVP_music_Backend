@@ -78,7 +78,9 @@ export const getArtistsSchema = z.object({
     isVerified: booleanSchema.optional(),
 
     // Sort nâng cao
-    sort: z.enum(["popular", "newest", "name", "listeners"]).default("popular"),
+    sort: z
+      .enum(["popular", "newest", "name", "monthlyListeners"])
+      .default("popular"),
   }),
 });
 

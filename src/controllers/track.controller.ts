@@ -7,7 +7,11 @@ import {
   CreateTrackInput,
   UpdateTrackInput,
   TrackFilterInput,
+  ChangeStatusInput,
+  BulkUpdateTrackInput,
 } from "../validations/track.validation";
+import { trackIdsSchema } from "../validations/common.validate";
+import { getRealtimeChart } from "../services/chart.service";
 
 // 1. UPLOAD TRACK
 export const uploadTrack = catchAsync(async (req: Request, res: Response) => {
@@ -81,3 +85,67 @@ export const getTrackDetail = catchAsync(
     });
   }
 );
+export const changeTrackStatus = catchAsync(
+  async (req: Request, res: Response) => {
+    const trackId = req.params.id;
+    const track = await trackService.changeTrackStatus(trackId, req.body);
+    res.status(httpStatus.OK).json({
+      success: true,
+      data: track,
+    });
+  }
+);
+// 6. Retry Transcode (Tính năng bạn vừa thêm)
+export const retryTranscode = catchAsync(
+  async (req: Request, res: Response) => {
+    const { id } = req.params;
+
+    // Gọi Service logic
+    const track = await trackService.retryTranscode(id);
+
+    res.status(httpStatus.OK).json({
+      success: true,
+      message: "Đã gửi lệnh xử lý lại (Re-Transcode) thành công!",
+      data: {
+        trackId: track._id,
+        status: track.status,
+      },
+    });
+  }
+);
+export const bulkUpdateTracks = catchAsync(
+  async (req: Request, res: Response) => {
+    // 1. Lấy dữ liệu đã được validate từ Body
+    const { trackIds, updates } = req.body as BulkUpdateTrackInput;
+
+    // 2. Gọi Service xử lý logic phức tạp (Counter, DB Update)
+    const result = await trackService.bulkUpdateTracks(
+      req.user as IUser,
+      trackIds,
+      updates
+    );
+
+    // 3. Trả về kết quả
+    res.status(httpStatus.OK).json({
+      success: true,
+      message: `Đã cập nhật thành công ${result.modifiedCount} bài hát.`,
+      data: {
+        matched: result.matchedCount,
+        modified: result.modifiedCount,
+      },
+    });
+  }
+);
+export const getTopChart = async (req: Request, res: Response) => {
+  try {
+    const data = await getRealtimeChart();
+    res.status(200).json({
+      success: true,
+      data: data,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    console.error("Get Chart Error:", error);
+    res.status(500).json({ success: false, message: "Internal Server Error" });
+  }
+};

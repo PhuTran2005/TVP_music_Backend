@@ -6,11 +6,13 @@ import Artist from "../models/Artist";
 import Album from "../models/Album";
 import Genre from "../models/Genre";
 import ApiError from "../utils/ApiError";
-import { addTranscodeJob } from "../queue/producer";
+import { addTranscodeJob, audioQueue } from "../queue/producer";
 import { generateSafeSlug } from "../utils/slug";
 import { deleteFileFromCloud, deleteTrackFolder } from "../utils/cloudinary";
 import path from "path";
 import {
+  BulkUpdateTrackInput,
+  ChangeStatusInput,
   CreateTrackInput,
   TrackFilterInput,
   UpdateTrackInput,
@@ -231,6 +233,7 @@ class TrackService {
     }
 
     // --- B. GENRE SYNC ---
+    // --- B. GENRE SYNC (Đã sửa) ---
     if (data.genreIds) {
       const newGenreIds = parseGenreIds(data.genreIds);
       const newGenreIdsStr = newGenreIds.map((id) => id.toString());
@@ -242,18 +245,25 @@ class TrackService {
         (id) => !newGenreIdsStr.includes(id)
       );
 
+      // Tăng count (Không cần check, tăng thoải mái)
       if (addedGenres.length > 0) {
         await Genre.updateMany(
           { _id: { $in: addedGenres } },
           { $inc: { trackCount: 1 } }
         );
       }
+
+      // 🔥 GIẢM COUNT AN TOÀN: Chỉ giảm khi trackCount > 0
       if (removedGenres.length > 0) {
         await Genre.updateMany(
-          { _id: { $in: removedGenres } },
+          {
+            _id: { $in: removedGenres },
+            trackCount: { $gt: 0 }, // <--- THÊM DÒNG NÀY
+          },
           { $inc: { trackCount: -1 } }
         );
       }
+
       track.genres = newGenreIds;
     }
 
@@ -366,7 +376,10 @@ class TrackService {
     await Promise.all([
       Artist.findByIdAndUpdate(track.artist, { $inc: { totalTracks: -1 } }),
       Genre.updateMany(
-        { _id: { $in: track.genres } },
+        {
+          _id: { $in: track.genres },
+          trackCount: { $gt: 0 }, // <--- THÊM DÒNG NÀY
+        },
         { $inc: { trackCount: -1 } }
       ),
       track.album
@@ -476,6 +489,217 @@ class TrackService {
     // await Track.findByIdAndUpdate(track._id, { $inc: { playCount: 1 } });
 
     return { ...track.toObject(), isLiked };
+  }
+  async changeTrackStatus(trackId: string, newStatus: ChangeStatusInput) {
+    const track = await Track.findById(trackId);
+    if (!track) {
+      throw new ApiError(httpStatus.NOT_FOUND, "Track not found");
+    }
+
+    track.status = newStatus.status;
+    await track.save();
+    return track;
+  }
+  async retryTranscode(trackId: string) {
+    // 1. Tìm bài hát
+    const track = await Track.findById(trackId);
+    if (!track) {
+      throw new ApiError(httpStatus.NOT_FOUND, "Không tìm thấy bài hát");
+    }
+
+    // 2. Validate
+    if (track.status === "processing") {
+      throw new ApiError(
+        httpStatus.BAD_REQUEST,
+        "Bài hát đang được xử lý, vui lòng đợi."
+      );
+    }
+
+    if (!track.trackUrl) {
+      throw new ApiError(
+        httpStatus.BAD_REQUEST,
+        "Không tìm thấy file gốc. Vui lòng upload lại."
+      );
+    }
+
+    // 3. Trích xuất file key để worker có thể tải về (nếu cần dùng SDK)
+    const fileKey = this.getB2KeyFromUrl(track.trackUrl);
+
+    // 4. CLEANUP: Xóa folder HLS cũ (theo slug structure)
+    // Cấu trúc folder: tracks/{slug}/hls/
+    const hlsFolderPrefix = `tracks/${track.slug}/hls/`;
+
+    console.log(`🗑️ [Retry] Cleaning up old HLS folder: ${hlsFolderPrefix}`);
+    await deleteFolderFromB2(hlsFolderPrefix);
+
+    // 5. Reset trạng thái
+    track.status = "pending"; // Dùng 'pending' để thống nhất với create
+    track.errorReason = "";
+    track.hlsUrl = "";
+    await track.save();
+
+    // 6. Add Job
+    await audioQueue.add(
+      "transcode",
+      {
+        trackId: track._id.toString(),
+        fileKey: fileKey, // Gửi key cho worker
+        fileUrl: track.trackUrl, // Gửi cả URL phòng khi worker cần download direct
+        slug: track.slug,
+        fileName: track.title, // Worker log cho đẹp
+      },
+      {
+        priority: 1, // Ưu tiên
+        attempts: 3,
+        backoff: 5000,
+      }
+    );
+
+    return track;
+  }
+  // ---------------------------------------------------------
+  // 🔥 7. BULK UPDATE TRACKS (CORE LOGIC)
+  // ---------------------------------------------------------
+  async bulkUpdateTracks(
+    currentUser: IUser,
+    trackIds: string[],
+    updates: BulkUpdateTrackInput["updates"]
+  ) {
+    // 1. Permission Check: Đảm bảo user sở hữu tất cả các bài hát này (nếu không phải Admin)
+    // Nếu là Admin thì bỏ qua check này để có quyền sửa toàn hệ thống
+    if (currentUser.role !== "admin") {
+      const count = await Track.countDocuments({
+        _id: { $in: trackIds },
+        uploader: currentUser._id,
+      });
+
+      // Nếu số lượng tìm thấy không khớp với số lượng ID gửi lên -> Có bài không thuộc quyền sở hữu
+      if (count !== trackIds.length) {
+        throw new ApiError(
+          httpStatus.FORBIDDEN,
+          "Bạn không có quyền chỉnh sửa một số bài hát trong danh sách đã chọn."
+        );
+      }
+    }
+
+    // 2. Logic Update Album Counter (Phức tạp nhất: Cần giảm count album cũ, tăng count album mới)
+    // Chỉ chạy logic này khi người dùng thực sự muốn đổi Album (albumId !== undefined)
+    if (updates.albumId !== undefined) {
+      // a. Tìm các bài hát trong danh sách đang có Album để giảm counter cũ
+      const tracksWithAlbum = await Track.find({
+        _id: { $in: trackIds },
+        album: { $ne: null },
+      }).select("album duration");
+
+      // b. Gom nhóm theo Album ID cũ để trừ 1 lần cho tối ưu DB (Batch Update)
+      const albumStats: Record<string, { count: number; duration: number }> =
+        {};
+
+      tracksWithAlbum.forEach((t) => {
+        const aId = t.album!.toString();
+        if (!albumStats[aId]) albumStats[aId] = { count: 0, duration: 0 };
+        albumStats[aId].count++;
+        albumStats[aId].duration += t.duration || 0;
+      });
+
+      // c. Thực hiện trừ Counter ở các Album cũ (Dùng Promise.all cho nhanh)
+      const decreasePromises = Object.keys(albumStats).map((aId) =>
+        Album.findByIdAndUpdate(aId, {
+          $inc: {
+            totalTracks: -albumStats[aId].count,
+            totalDuration: -albumStats[aId].duration,
+          },
+        })
+      );
+      await Promise.all(decreasePromises);
+
+      // d. Cộng Counter cho Album MỚI (nếu không phải là gỡ album - tức là updates.albumId có giá trị)
+      if (updates.albumId) {
+        // Lấy tổng duration của TẤT CẢ track được chọn (kể cả track chưa có album trước đó)
+        const allSelectedTracks = await Track.find({
+          _id: { $in: trackIds },
+        }).select("duration");
+
+        const totalDuration = allSelectedTracks.reduce(
+          (sum, t) => sum + (t.duration || 0),
+          0
+        );
+
+        await Album.findByIdAndUpdate(updates.albumId, {
+          $inc: {
+            totalTracks: trackIds.length,
+            totalDuration: totalDuration,
+          },
+        });
+      }
+    }
+
+    // 3. Logic Update Genre Counter (Tương tự Album nhưng đơn giản hơn chút vì quan hệ N-N)
+    // Nếu thay đổi Genre -> Phải giảm counter ở genre cũ và tăng ở genre mới
+    if (updates.genreIds) {
+      // Lấy danh sách Genre cũ của từng bài để trừ count
+      const tracks = await Track.find({ _id: { $in: trackIds } }).select(
+        "genres"
+      );
+
+      const genreStatsToRemove: Record<string, number> = {};
+      tracks.forEach((t) => {
+        t.genres.forEach((gId) => {
+          const id = gId.toString();
+          genreStatsToRemove[id] = (genreStatsToRemove[id] || 0) + 1;
+        });
+      });
+
+      // Trừ Counter cũ
+      await Promise.all(
+        Object.keys(genreStatsToRemove).map((gId) =>
+          Genre.updateOne(
+            // Dùng updateOne để custom filter
+            { _id: gId, trackCount: { $gte: genreStatsToRemove[gId] } }, // Chỉ trừ nếu số hiện tại >= số cần trừ
+            { $inc: { trackCount: -genreStatsToRemove[gId] } }
+          )
+        )
+      );
+
+      // Cộng Counter mới
+      const newGenreIds = parseGenreIds(updates.genreIds);
+      await Genre.updateMany(
+        { _id: { $in: newGenreIds } },
+        { $inc: { trackCount: trackIds.length } } // Mỗi genre mới sẽ được cộng thêm số lượng bài hát
+      );
+    }
+
+    // 4. Chuẩn bị payload update cho MongoDB
+    const updatePayload: any = {};
+
+    if (updates.albumId !== undefined) {
+      updatePayload.album = updates.albumId || null; // Nếu string rỗng -> set null (Gỡ album)
+    }
+
+    if (updates.genreIds) {
+      updatePayload.genres = parseGenreIds(updates.genreIds);
+    }
+
+    if (updates.tags) {
+      updatePayload.tags = parseTags(updates.tags);
+    }
+
+    if (updates.isPublic !== undefined) {
+      updatePayload.isPublic = updates.isPublic;
+    }
+
+    if (updates.status) {
+      updatePayload.status = updates.status;
+    }
+
+    // 5. Execute Update Many
+    // updateMany của Mongoose trả về { matchedCount, modifiedCount, ... }
+    const result = await Track.updateMany(
+      { _id: { $in: trackIds } },
+      { $set: updatePayload }
+    );
+
+    return result;
   }
 }
 

@@ -119,3 +119,20 @@ export const removeTracks = catchAsync(async (req: Request, res: Response) => {
     data: { removedCount: result.removedCount },
   });
 });
+// 8. Reorder Tracks
+export const reorderTracks = catchAsync(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const { trackIds } = req.body; // Mảng ID đã sắp xếp từ Client gửi xuống
+
+  const result = await playlistService.reorderTracks(
+    id,
+    trackIds,
+    req.user as IUser
+  );
+
+  res.status(httpStatus.OK).json({
+    success: true,
+    message: "Đã cập nhật thứ tự bài hát",
+    data: result,
+  });
+});

@@ -6,9 +6,10 @@ dotenv.config();
 import http from "http";
 import mongoose from "mongoose";
 import app from "./app"; // Import app từ file trên
-import { connectRedis } from "./config/redis"; // Import hàm connect Redis
+import redisClient, { connectRedis } from "./config/redis"; // Import hàm connect Redis
 import "./queue/worker"; // Khởi động Worker Queue
 import { initSocket } from "./socket";
+import { initCronJobs } from "./cron";
 
 const startServer = async () => {
   try {
@@ -27,7 +28,7 @@ const startServer = async () => {
     // 5. Khởi tạo Socket.IO
     initSocket(server);
     console.log("✅ Socket.IO initialized");
-
+    initCronJobs();
     // 6. Chạy Server
     const PORT = process.env.PORT || 8000;
     server.listen(PORT, () => {
@@ -37,8 +38,14 @@ const startServer = async () => {
     // (Optional) Xử lý tắt server mượt mà
     const exitHandler = () => {
       if (server) {
-        server.close(() => {
+        server.close(async () => {
           console.log("Server closed");
+
+          // Đóng kết nối Database an toàn
+          await mongoose.disconnect();
+          await redisClient.quit(); // Đóng Redis
+          console.log("Database connections closed");
+
           process.exit(1);
         });
       } else {

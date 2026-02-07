@@ -68,3 +68,13 @@ export const deleteGenre = catchAsync(async (req: Request, res: Response) => {
     message: "Đã xóa thể loại vĩnh viễn",
   });
 });
+export const getGenreDetail = catchAsync(
+  async (req: Request, res: Response) => {
+    const genre = await genreService.getGenreBySlug(req.params.slug);
+
+    res.status(httpStatus.OK).json({
+      success: true,
+      data: genre,
+    });
+  }
+);

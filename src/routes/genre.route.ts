@@ -20,7 +20,8 @@ const router = express.Router();
 
 // Lấy danh sách (Validate query params như page, limit...)
 router.get("/", validate(getGenresSchema), genreController.getGenres);
-
+// GET /api/genres/:slug
+router.get("/:slug", genreController.getGenreDetail);
 // ==========================================
 // 🔴 ADMIN ONLY ROUTES
 // ==========================================

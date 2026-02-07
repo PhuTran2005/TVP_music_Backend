@@ -9,6 +9,8 @@ import searchRoutes from "./search.route";
 import genreRoutes from "./genre.route";
 import artistRoutes from "./artist.route";
 import dashboardRoutes from "./dashboard.route";
+import verificationRoutes from "./verification.route";
+import analyticRoutes from "./analytics.routes";
 
 const router = express.Router();
 
@@ -21,6 +23,8 @@ router.use("/albums", albumRoutes);
 router.use("/playlists", playlistRoutes);
 router.use("/interactions", interactionRoutes);
 router.use("/search", searchRoutes);
+router.use("/verification", verificationRoutes);
+router.use("/analytics", analyticRoutes);
 
 router.use("/genres", genreRoutes);
 

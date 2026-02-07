@@ -1,5 +1,9 @@
 import express from "express";
-import { protect, optionalAuth } from "../middlewares/auth.middleware";
+import {
+  protect,
+  optionalAuth,
+  authorize,
+} from "../middlewares/auth.middleware";
 import validate from "../middlewares/validate";
 import * as playlistController from "../controllers/playlist.controller";
 
@@ -9,6 +13,7 @@ import {
   addTracksToPlaylistSchema,
   getPlaylistsSchema,
   removeTracksToPlaylistSchema,
+  updatePlaylistTracksSchema,
   // removeTrackSchema, // Nhớ tạo thêm schema này nếu cần check :trackId
 } from "../validations/playlist.validation";
 import { uploadImages } from "../config/upload";
@@ -81,5 +86,11 @@ router.patch(
 );
 
 router.delete("/:id", protect, playlistController.deletePlaylist);
-
+router.put(
+  "/:id/tracks",
+  protect,
+  authorize("admin"), // Chỉ admin mới được reorder system playlist (hoặc chủ sở hữu)
+  validate(updatePlaylistTracksSchema),
+  playlistController.reorderTracks
+);
 export default router;

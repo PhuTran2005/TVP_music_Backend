@@ -61,24 +61,48 @@ export const calculateGrowth = (current: number, previous: number): number => {
   if (previous === 0) return current > 0 ? 100 : 0;
   return Number((((current - previous) / previous) * 100).toFixed(2));
 };
-
-// Điền số 0 vào những ngày không có dữ liệu để biểu đồ không bị gãy
 export const fillMissingDates = (
   data: { _id: string; count: number }[],
   days: number
 ): ChartData[] => {
   const endDate = new Date();
-  const startDate = subDays(endDate, days - 1);
+  const startDate = subDays(endDate, days - 1); // Trừ days-1 để tính cả hôm nay
+
+  // Tạo danh sách tất cả các ngày trong khoảng
   const dateRange = eachDayOfInterval({ start: startDate, end: endDate });
 
   // Tạo Map để tra cứu nhanh: "2024-05-20" => 10
+  // Dùng Map giúp độ phức tạp giảm từ O(N^2) xuống O(N)
   const dataMap = new Map(data.map((item) => [item._id, item.count]));
 
   return dateRange.map((date) => {
     const dateStr = format(date, "yyyy-MM-dd");
     return {
-      date: dateStr,
-      value: dataMap.get(dateStr) || 0, // Nếu không có dữ liệu ngày đó, trả về 0
+      _id: dateStr, // 🔥 SỬA: Đổi 'date' thành '_id' cho khớp DTO
+      count: dataMap.get(dateStr) || 0, // 🔥 SỬA: Đổi 'value' thành 'count' cho khớp DTO
     };
   });
+};
+// src/utils/helper.ts
+
+export const formatBytes = (bytes: number, decimals = 2) => {
+  if (!+bytes) return "0 Bytes";
+
+  const k = 1024;
+  const dm = decimals < 0 ? 0 : decimals;
+  const sizes = ["Bytes", "KB", "MB", "GB", "TB"];
+
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+
+  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
+};
+
+// 2. Hàm tính phần trăm an toàn
+export const calculatePercent = (used: number, limit: number) => {
+  // Nếu không có limit hoặc limit = 0 thì trả về 0 để tránh chia cho 0
+  if (!limit || limit === 0) return 0;
+
+  const percent = (used / limit) * 100;
+  // Giới hạn max 100% để giao diện không bị vỡ
+  return Number(Math.min(percent, 100).toFixed(2));
 };

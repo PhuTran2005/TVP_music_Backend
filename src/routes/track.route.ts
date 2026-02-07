@@ -5,11 +5,7 @@ import {
   optionalAuth,
 } from "../middlewares/auth.middleware";
 import validate from "../middlewares/validate";
-
-// 🔥 FIX: Import từ file cấu hình mới (config/upload.ts)
-// File này chứa cấu hình upload lên B2 cho Audio/Cover
 import { uploadTrackFiles } from "../config/upload";
-
 import * as trackController from "../controllers/track.controller";
 
 // Import Schemas
@@ -17,6 +13,8 @@ import {
   createTrackSchema,
   updateTrackSchema,
   getTracksSchema,
+  changeStatusSchema,
+  bulkUpdateTracksSchema, // 🔥 IMPORT MỚI
 } from "../validations/track.validation";
 
 const router = express.Router();
@@ -24,16 +22,13 @@ const router = express.Router();
 // ==========================================
 // 🟢 PUBLIC ROUTES
 // ==========================================
-
-// Lấy danh sách (Có validate query)
 router.get(
   "/",
-  optionalAuth, // Để check bài Private của chính mình hoặc check isLiked
+  optionalAuth,
   validate(getTracksSchema),
   trackController.getTracks
 );
-
-// Xem chi tiết
+router.get("/charts/realtime", trackController.getTopChart); // 🔥 Route này
 router.get("/:id", optionalAuth, trackController.getTrackDetail);
 
 // ==========================================
@@ -42,16 +37,34 @@ router.get("/:id", optionalAuth, trackController.getTrackDetail);
 router.use(protect);
 
 // 1. UPLOAD
-// Thứ tự: Check quyền -> Upload Multer (B2) -> Validate Body (Zod) -> Controller
 router.post(
-  "/", // Chuẩn RESTful thì là POST / (tương ứng với /api/tracks)
+  "/",
   authorize("artist", "admin"),
   uploadTrackFiles,
   validate(createTrackSchema),
   trackController.uploadTrack
 );
 
-// 2. UPDATE
+// 2. BULK OPERATIONS (🔥 NEW SECTION)
+// Đặt trước route /:id để tránh xung đột
+router.patch(
+  "/bulk/update",
+  authorize("admin"), // Thường chỉ Admin mới được làm Bulk Update để an toàn
+  validate(bulkUpdateTracksSchema), // Validate input chặt chẽ
+  trackController.bulkUpdateTracks
+);
+
+// 3. SINGLE UPDATE & ACTIONS
+router.patch(
+  "/change-status/:id",
+  authorize("artist", "admin"),
+  validate(changeStatusSchema),
+  trackController.changeTrackStatus
+);
+
+router.post("/:id/retry", authorize("admin"), trackController.retryTranscode);
+
+// Update chi tiết bài hát (File, Metadata)
 router.patch(
   "/:id",
   authorize("artist", "admin"),
@@ -60,7 +73,7 @@ router.patch(
   trackController.updateTrack
 );
 
-// 3. DELETE
+// 4. DELETE
 router.delete(
   "/:id",
   authorize("artist", "admin"),

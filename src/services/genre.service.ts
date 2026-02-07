@@ -3,7 +3,7 @@ import Track from "../models/Track";
 import Album from "../models/Album";
 import ApiError from "../utils/ApiError";
 import httpStatus from "http-status";
-import { generateSafeSlug } from "../utils/slug";
+import { generateSafeSlug, generateUniqueSlug } from "../utils/slug";
 import { deleteFileFromCloud } from "../utils/cloudinary";
 import { Types } from "mongoose";
 import {
@@ -31,7 +31,7 @@ class GenreService {
       }
     }
 
-    const slug = await generateSafeSlug(Genre, data.name);
+    const slug = await generateUniqueSlug(Genre, data.name);
     const imageUrl = file ? file.path : "";
 
     try {
@@ -159,7 +159,7 @@ class GenreService {
         throw new ApiError(httpStatus.BAD_REQUEST, "Tên thể loại đã tồn tại");
       }
       genre.name = data.name;
-      genre.slug = await generateSafeSlug(Genre, data.name);
+      genre.slug = await generateUniqueSlug(Genre, data.name);
     }
 
     // --- 🔥 LOGIC CHECK PARENT CHUẨN ---
@@ -299,6 +299,65 @@ class GenreService {
     }
 
     return false;
+  }
+  /**
+   * 4. GET GENRE DETAIL
+   * Bao gồm: Info, Sub-genres, và Breadcrumbs
+   */
+  async getGenreBySlug(slug: string) {
+    // 1. Lấy thông tin Genre hiện tại
+    const genre = await Genre.findOne({ slug })
+      .populate("parentId", "_id name slug image color") // Lấy info cha trực tiếp
+      .lean();
+
+    if (!genre) {
+      throw new ApiError(httpStatus.NOT_FOUND, "Không tìm thấy thể loại");
+    }
+
+    // 2. Lấy danh sách Thể loại con (Sub-genres)
+    // Giúp UI hiển thị: "Khám phá thêm trong dòng nhạc này"
+    const subGenres = await Genre.find({
+      parentId: genre._id,
+      isActive: true, // Chỉ lấy con đang active
+    })
+      .select("_id name slug image trackCount priority")
+      .sort({ priority: -1, trackCount: -1 }) // Sắp xếp theo độ ưu tiên & độ phổ biến
+      .lean();
+
+    // 3. Build Breadcrumbs (Truy xuất ngược lên Root)
+    // Giúp UI hiển thị: Trang chủ > Pop > K-Pop
+    const breadcrumbs = await this.buildBreadcrumbs(genre);
+
+    return {
+      ...genre,
+      subGenres, // List con
+      breadcrumbs, // Đường dẫn cha ông
+    };
+  }
+
+  // --- HELPER: Build Breadcrumbs ---
+  // Input: Genre hiện tại (đã lean)
+  // Output: Array [{_id, name, slug}, {_id, name, slug}...]
+  async buildBreadcrumbs(currentGenre: any) {
+    const crumbs = [];
+    let currentParentId = currentGenre.parentId?._id || currentGenre.parentId;
+
+    // Lặp ngược lên trên cho đến khi hết cha (gặp Root)
+    // Giới hạn 10 cấp để an toàn, dù thực tế Genre hiếm khi sâu quá 3 cấp
+    for (let i = 0; i < 10; i++) {
+      if (!currentParentId) break;
+
+      const parent = await Genre.findById(currentParentId)
+        .select("_id name slug parentId")
+        .lean();
+
+      if (!parent) break;
+
+      crumbs.unshift(parent); // Đẩy vào đầu mảng để thứ tự là Root -> Child
+      currentParentId = parent.parentId;
+    }
+
+    return crumbs;
   }
 }
 

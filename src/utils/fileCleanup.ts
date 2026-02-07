@@ -3,7 +3,7 @@ import {
   ListObjectsV2Command,
   DeleteObjectsCommand,
 } from "@aws-sdk/client-s3";
-import { cloudinary, s3 } from "../config/upload";
+import { cloudinary, s3 } from "../config/storage";
 
 // ========================================================================
 // 1. XỬ LÝ CLOUDINARY (CHO ẢNH: Avatar, Cover)

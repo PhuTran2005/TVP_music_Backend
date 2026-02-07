@@ -6,6 +6,7 @@ import {
   objectIdSchema,
   tagsSchema,
 } from "./common.validate";
+import status from "http-status";
 
 // --- 1. CREATE TRACK SCHEMA ---
 export const createTrackSchema = z.object({
@@ -66,8 +67,61 @@ export const updateTrackSchema = z.object({
     duration: z.coerce.number().min(0).optional(),
   }),
 });
+// --- 3. CHANGE STATUS SCHEMA ---
+export const changeStatusSchema = z.object({
+  params: z.object({
+    id: objectIdSchema,
+  }),
+  body: z.object({
+    status: z.enum(["pending", "ready", "failed", "processing"]),
+  }),
+});
+// --- 4. BULK UPDATE SCHEMA (🔥 NEW) ---
+export const bulkUpdateTracksSchema = z.object({
+  body: z.object({
+    // 1. Danh sách ID bài hát cần sửa (Bắt buộc)
+    trackIds: z
+      .array(objectIdSchema)
+      .min(1, "Vui lòng chọn ít nhất 1 bài hát")
+      .max(
+        100,
+        "Giới hạn chỉnh sửa tối đa 100 bài hát cùng lúc để đảm bảo hiệu năng"
+      ),
 
-// --- 3. GET TRACKS SCHEMA (Filter) ---
+    // 2. Object chứa các thông tin cần thay đổi
+    updates: z
+      .object({
+        // Album: Cho phép null để "Gỡ bài hát khỏi Album"
+        albumId: nullableObjectIdSchema.optional(),
+
+        // Genre: Thay thế toàn bộ danh sách thể loại cũ
+        genreIds: genreIdsSchema.optional(),
+
+        // Tags: Thay thế tags cũ
+        tags: tagsSchema.optional(),
+
+        // Hiển thị/Ẩn
+        isPublic: booleanSchema.optional(),
+
+        // Trạng thái: Dành cho Admin muốn duyệt nhanh hoặc gỡ bài lỗi
+        status: z.enum(["pending", "ready", "failed", "processing"]).optional(),
+      })
+      // 🔥 Validate nâng cao: Bắt buộc phải có ít nhất 1 trường để update
+      // Tránh trường hợp gửi request rỗng làm tốn tài nguyên DB
+      .refine(
+        (data) => {
+          // Kiểm tra xem có key nào khác undefined không
+          return Object.values(data).some((value) => value !== undefined);
+        },
+        {
+          message:
+            "Phải chọn ít nhất một thông tin để cập nhật (Album, Tags, Genre...)",
+        }
+      ),
+  }),
+});
+
+// --- 5. GET TRACKS SCHEMA (Filter) ---
 export const getTracksSchema = z.object({
   query: z.object({
     page: z.coerce.number().min(1).default(1),
@@ -88,4 +142,8 @@ export const getTracksSchema = z.object({
 // --- EXPORT TYPES ---
 export type CreateTrackInput = z.infer<typeof createTrackSchema>["body"];
 export type UpdateTrackInput = z.infer<typeof updateTrackSchema>["body"];
+export type ChangeStatusInput = z.infer<typeof changeStatusSchema>["body"];
+export type BulkUpdateTrackInput = z.infer<
+  typeof bulkUpdateTracksSchema
+>["body"];
 export type TrackFilterInput = z.infer<typeof getTracksSchema>["query"];

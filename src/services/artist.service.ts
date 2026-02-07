@@ -61,6 +61,7 @@ class ArtistService {
       Album.find({ artist: artistId, isPublic: true })
         .sort({ releaseYear: -1 }) // Mới nhất lên đầu
         .limit(10) // Lấy 10 album gần nhất
+        .populate("artist", "name")
         .lean(),
     ]);
 
@@ -115,7 +116,7 @@ class ArtistService {
       case "popular":
         sortOption = { totalPlays: -1, totalFollowers: -1 };
         break;
-      case "listeners":
+      case "monthlyListeners":
         sortOption = { monthlyListeners: -1 };
         break; // Sort theo Monthly Listeners
       case "newest":
@@ -156,7 +157,7 @@ class ArtistService {
    */
   async createArtistByAdmin(
     data: CreateArtistInput,
-    files?: { [fieldname: string]: Express.Multer.File[] }
+    files?: { [fieldname: string]: Express.Multer.File[] },
   ) {
     // 1. Kiểm tra tồn tại (Case-insensitive để tránh "Sơn Tùng" và "sơn tùng")
     const existingArtist = await Artist.findOne({
@@ -188,12 +189,12 @@ class ArtistService {
           throw new ApiError(httpStatus.NOT_FOUND, "User ID không tồn tại");
 
         const hasProfile = await Artist.exists({ user: data.userId }).session(
-          session
+          session,
         );
         if (hasProfile)
           throw new ApiError(
             httpStatus.BAD_REQUEST,
-            "User này đã liên kết với một Artist khác"
+            "User này đã liên kết với một Artist khác",
           );
 
         userId = data.userId;
@@ -221,7 +222,7 @@ class ArtistService {
             },
           },
         ],
-        { session }
+        { session },
       );
 
       const artist = newArtist[0];
@@ -234,7 +235,7 @@ class ArtistService {
             role: "artist",
             artistProfile: artist._id,
           },
-          { session }
+          { session },
         );
       }
 
@@ -242,7 +243,7 @@ class ArtistService {
         await Genre.updateMany(
           { _id: { $in: genres } },
           { $inc: { artistCount: 1 } },
-          { session }
+          { session },
         );
       }
 
@@ -253,7 +254,7 @@ class ArtistService {
       // 🔥 Rollback file trên Cloudinary nếu DB lỗi
       const allFiles = [avatar, coverImage, ...galleryImages].filter(Boolean);
       allFiles.forEach((path) =>
-        deleteFileFromCloud(path, "image").catch(null)
+        deleteFileFromCloud(path, "image").catch(null),
       );
       throw error;
     } finally {
@@ -267,7 +268,7 @@ class ArtistService {
   async updateArtistByAdmin(
     id: string,
     data: UpdateArtistInput,
-    files?: { [fieldname: string]: Express.Multer.File[] }
+    files?: { [fieldname: string]: Express.Multer.File[] },
   ) {
     const artist = await Artist.findById(id);
     if (!artist)
@@ -315,12 +316,16 @@ class ArtistService {
         added.length &&
           Genre.updateMany(
             { _id: { $in: added } },
-            { $inc: { artistCount: 1 } }
+            { $inc: { artistCount: 1 } },
           ),
+        // Tìm đoạn removed.length
         removed.length &&
           Genre.updateMany(
-            { _id: { $in: removed } },
-            { $inc: { artistCount: -1 } }
+            {
+              _id: { $in: removed },
+              artistCount: { $gt: 0 }, // <--- THÊM DÒNG NÀY
+            },
+            { $inc: { artistCount: -1 } },
           ),
       ]);
       artist.genres = newGenreIds;
@@ -345,12 +350,12 @@ class ArtistService {
       ? parseTags(data.keptImages)
       : artist.images;
     const deletedImages = artist.images.filter(
-      (img) => !keptImages.includes(img)
+      (img) => !keptImages.includes(img),
     );
 
     // Xóa ảnh bị loại bỏ khỏi Cloudinary
     deletedImages.forEach((img) =>
-      deleteFileFromCloud(img, "image").catch(null)
+      deleteFileFromCloud(img, "image").catch(null),
     );
 
     const newUploads = files?.["images"]?.map((f) => f.path) || [];
@@ -401,7 +406,7 @@ class ArtistService {
     if (hasAlbums || hasTracks) {
       throw new ApiError(
         httpStatus.BAD_REQUEST,
-        "Không thể xóa Artist vẫn còn Album/Track"
+        "Không thể xóa Artist vẫn còn Album/Track",
       );
     }
 
@@ -421,18 +426,22 @@ class ArtistService {
       await deleteFileFromCloud(artist.avatar, "image").catch(console.error);
     if (artist.coverImage)
       await deleteFileFromCloud(artist.coverImage, "image").catch(
-        console.error
+        console.error,
       );
     if (artist.images && artist.images.length > 0) {
       artist.images.forEach((img) =>
-        deleteFileFromCloud(img, "image").catch(console.error)
+        deleteFileFromCloud(img, "image").catch(console.error),
       );
     }
     // Trước khi deleteOne:
+    // Trước khi deleteOne
     if (artist.genres && artist.genres.length > 0) {
       await Genre.updateMany(
-        { _id: { $in: artist.genres } },
-        { $inc: { artistCount: -1 } }
+        {
+          _id: { $in: artist.genres },
+          artistCount: { $gt: 0 }, // <--- THÊM DÒNG NÀY
+        },
+        { $inc: { artistCount: -1 } },
       );
     }
     await artist.deleteOne();
@@ -453,7 +462,7 @@ class ArtistService {
     if (!artist) {
       throw new ApiError(
         httpStatus.FORBIDDEN,
-        "Bạn chưa có hồ sơ Nghệ sĩ để chỉnh sửa"
+        "Bạn chưa có hồ sơ Nghệ sĩ để chỉnh sửa",
       );
     }
 

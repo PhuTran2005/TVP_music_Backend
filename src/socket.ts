@@ -1,69 +1,147 @@
 import { Server as HttpServer } from "http";
 import { Server, Socket } from "socket.io";
+import analyticsService from "./services/analytics.service";
+import { getRealtimeChart } from "./services/chart.service";
+// 👇 Nhớ import service analytics
 
 let io: Server;
 
-/**
- * Khởi tạo Socket.IO server
- * @param httpServer - Server HTTP của Node.js (được tạo từ express app)
- */
+// Helper: Lấy IP thật
+const getClientIp = (socket: Socket): string => {
+  const forwarded = socket.handshake.headers["x-forwarded-for"];
+  if (forwarded) {
+    const ipList = typeof forwarded === "string" ? forwarded : forwarded[0];
+    return ipList.split(",")[0].trim();
+  }
+  return socket.handshake.address || "";
+};
+
 export const initSocket = (httpServer: HttpServer) => {
   io = new Server(httpServer, {
     cors: {
-      // Cho phép Frontend kết nối (quan trọng)
-      origin: process.env.CLIENT_URL || "http://localhost:5173",
+      // 🔥 FIX QUAN TRỌNG: Cho phép tất cả (*) để test kết nối trước
+      // Nếu để localhost:5173 mà Vite nhảy sang 5174 là tạch ngay
+      origin: "*",
       methods: ["GET", "POST"],
-      credentials: true, // Cho phép gửi cookie/headers
+      credentials: true,
     },
-    // Thời gian chờ ping để giữ kết nối (tránh disconnect nhảm)
     pingTimeout: 60000,
+    transports: ["websocket", "polling"],
   });
 
   io.on("connection", (socket: Socket) => {
-    console.log(`🔌 Socket connected: ${socket.id}`);
+    // 👇 LOG NÀY PHẢI HIỆN KHI F5 TRÌNH DUYỆT
+    console.log(
+      `🔌 Socket Connected: ${socket.id} | IP: ${getClientIp(socket)}`
+    );
 
-    // --- CÁC SỰ KIỆN CƠ BẢN ---
-
-    // 1. Join Room: User vào xem chi tiết bài hát hoặc Dashboard
-    // Client gửi: socket.emit("join_room", "track_123")
+    // =================================================
+    // PHẦN 1: LOGIC JOIN ROOM / LISTENING (Của File 1 cũ)
+    // =================================================
     socket.on("join_room", (room: string) => {
       socket.join(room);
       console.log(`User ${socket.id} joined room: ${room}`);
     });
 
-    // 2. Leave Room
     socket.on("leave_room", (room: string) => {
       socket.leave(room);
-      console.log(`User ${socket.id} left room: ${room}`);
     });
 
-    // 3. User đang nghe nhạc (Realtime Listeners Count)
+    // Realtime Listeners Count (Số người đang nghe cùng 1 bài)
     socket.on("listening_track", (trackId: string) => {
       const roomName = `track:${trackId}`;
       socket.join(roomName);
-
-      // Đếm số người trong room và báo lại cho mọi người
       const count = io.sockets.adapter.rooms.get(roomName)?.size || 0;
       io.to(roomName).emit("listeners_count", count);
     });
 
-    // --- XỬ LÝ NGẮT KẾT NỐI ---
-    socket.on("disconnect", () => {
-      console.log(`❌ Socket disconnected: ${socket.id}`);
-      // Có thể thêm logic: Nếu user đang nghe nhạc mà thoát -> giảm view realtime
+    // =================================================
+    // PHẦN 2: LOGIC ANALYTICS (Của File 2 cũ - ĐƯỢC KÍCH HOẠT TẠI ĐÂY)
+    // =================================================
+
+    // A. Tracking Vị trí GeoIP ngay khi connect
+    analyticsService.trackUserLocation(getClientIp(socket));
+
+    // B. HEARTBEAT (User Online)
+    socket.on(
+      "client_heartbeat",
+      (data: { userId: string; trackId: string }) => {
+        // Logic backend cũ của bạn check if (data.userId && data.trackId) là SAI
+        // Sửa lại: Chỉ cần userId là tính online rồi
+        if (data.userId) {
+          analyticsService.pingUserActivity(data.userId, data.trackId);
+        }
+      }
+    );
+    socket.on("join_chart_page", () => {
+      socket.join("live_chart_room");
+      // Gửi data ngay lập tức (Initial Load qua Socket)
+      getRealtimeChart().then((data) => socket.emit("chart_update", data));
+    });
+
+    socket.on("leave_chart_page", () => {
+      socket.leave("live_chart_room");
+    });
+    // C. TRACK PLAY (Đếm View)
+    socket.on("track_play", (data: { trackId: string; userId?: string }) => {
+      // Đẩy vào Buffer của Analytics Service
+      analyticsService.trackPlay(
+        data.trackId,
+        data.userId,
+        getClientIp(socket)
+      );
+    });
+
+    // D. ADMIN DASHBOARD
+    socket.on("join_admin_dashboard", () => {
+      console.log("👨‍💻 Admin joined dashboard");
+      socket.join("admin_room");
+      // Gửi data ngay lập tức
+      analyticsService.getStats().then((stats) => {
+        socket.emit("admin_analytics_update", stats);
+      });
+    });
+
+    // --- DISCONNECT ---
+    // Server-side
+    socket.on("disconnect", (reason) => {
+      console.log(`❌ Disconnected: ${socket.id} | Reason: ${reason}`);
     });
   });
 
+  // =================================================
+  // PHẦN 3: SERVER PUSH (Gửi data cho Admin mỗi 5s)
+  // =================================================
+  setInterval(async () => {
+    try {
+      const room = io.sockets.adapter.rooms.get("admin_room");
+      // Chỉ gửi khi có người xem admin
+      if (room && room.size > 0) {
+        const stats = await analyticsService.getStats();
+        io.to("admin_room").emit("admin_analytics_update", stats);
+      }
+    } catch (error) {
+      console.error("Socket Push Error", error);
+    }
+  }, 5000);
+  setInterval(async () => {
+    try {
+      const room = io.sockets.adapter.rooms.get("live_chart_room");
+      // Chỉ tính toán khi có người xem
+      if (room && room.size > 0) {
+        const chartData = await getRealtimeChart();
+        io.to("live_chart_room").emit("chart_update", chartData);
+      }
+    } catch (e) {
+      console.error("Socket Push Error", e);
+    }
+  }, 10000);
   return io;
 };
 
-/**
- * Hàm lấy instance IO để dùng trong Controller/Service
- * Ví dụ: Khi upload nhạc xong thì bắn thông báo
- */
 export const getIO = () => {
   if (!io) {
-    throw new Error("Socket.io not initialized! Call initSocket first.");
+    throw new Error("Socket.io not initialized!");
   }
   return io;
 };

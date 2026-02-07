@@ -45,7 +45,8 @@ export interface ITrack extends Document {
   isDeleted: boolean; // Soft Delete
   playCount: number;
   likeCount: number;
-
+  // Nếu status = failed, lưu lý do lỗi ở đây
+  errorReason?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -121,6 +122,11 @@ const TrackSchema = new Schema<ITrack>(
     // === H. STATS & FLAGS ===
     playCount: { type: Number, default: 0, min: 0 },
     likeCount: { type: Number, default: 0, min: 0 },
+
+    errorReason: {
+      type: String,
+      default: "", // Mặc định là rỗng
+    },
 
     status: {
       type: String,

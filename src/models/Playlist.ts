@@ -26,7 +26,7 @@ export interface IPlaylist extends Document {
   // 5. Classification
   tags: string[];
   type: "playlist" | "album" | "radio" | "mix"; // Phân loại playlist
-
+  publishAt: Date;
   // 6. Privacy & Settings
   visibility: "public" | "private" | "unlisted"; // Quyền riêng tư nâng cao
   isSystem: boolean; // Playlist do hệ thống tạo (Editor's Choice)
@@ -74,7 +74,7 @@ const PlaylistSchema = new Schema<IPlaylist>(
       enum: ["playlist", "radio", "mix"], // Mix: Dạng Daily Mix do AI tạo
       default: "playlist",
     },
-
+    publishAt: { type: Date, default: Date.now, index: true },
     // --- PRIVACY ---
     // Thay isPublic boolean bằng enum xịn hơn
     visibility: {

@@ -24,7 +24,7 @@ async function downloadFile(url: string, outputPath: string) {
       url,
       method: "GET",
       responseType: "stream",
-      timeout: 60000, // 60s timeout
+      timeout: 300000, // 60s timeout
     });
     response.data.pipe(writer);
 
@@ -67,7 +67,9 @@ const worker = new Worker(
     const tmpDir = path.join(__dirname, "../../tmp", trackId);
     if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
 
-    const inputPath = path.join(tmpDir, "input.mp3");
+    // Sửa lại đoạn lấy inputPath
+    const ext = path.extname(job.data.fileName) || ".mp3"; // Lấy đuôi từ tên file gốc (cần gửi fileName trong job data)
+    const inputPath = path.join(tmpDir, `input${ext}`);
     const outputHlsPath = path.join(tmpDir, "index.m3u8");
     const segmentFilename = "segment_%03d.ts"; // Định dạng tên segment: segment_001.ts
 
@@ -145,9 +147,20 @@ const worker = new Worker(
       });
 
       console.log(`✅ [${trackId}] Finished Successfully!`);
-    } catch (error) {
-      console.error(`❌ [${trackId}] Failed:`, error);
-      await Track.findByIdAndUpdate(trackId, { status: "failed" });
+    } catch (error: any) {
+      console.error(`❌ [Job ${job.id}] Failed:`, error);
+
+      // 🔥 QUAN TRỌNG: LƯU LỖI VÀO DB
+      // Cắt ngắn lỗi nếu quá dài để tránh spam DB
+      const errorMessage = error.message || "Unknown error occurred";
+      const safeErrorMessage = errorMessage.substring(0, 500);
+
+      await Track.findByIdAndUpdate(trackId, {
+        status: "failed",
+        errorReason: safeErrorMessage, // <--- Lưu lý do vào đây
+      });
+
+      // Ném lỗi tiếp để BullMQ biết job này failed (để nó tính số lần retry)
       throw error;
     } finally {
       // 7. Cleanup
