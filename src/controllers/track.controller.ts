@@ -40,7 +40,7 @@ export const updateTrack = catchAsync(async (req: Request, res: Response) => {
     req.params.id,
     req.user as IUser,
     body,
-    files
+    files,
   );
 
   res.status(httpStatus.OK).json({
@@ -76,14 +76,14 @@ export const getTracks = catchAsync(async (req: Request, res: Response) => {
 // 5. GET DETAIL
 export const getTrackDetail = catchAsync(
   async (req: Request, res: Response) => {
-    const userId = req.user ? (req.user as IUser)._id.toString() : undefined;
-    const track = await trackService.getTrackById(req.params.id, userId);
+    const currentUser = req.user ? (req.user as IUser) : undefined;
+    const track = await trackService.getTrackById(req.params.id, currentUser);
 
     res.status(httpStatus.OK).json({
       success: true,
       data: track,
     });
-  }
+  },
 );
 export const changeTrackStatus = catchAsync(
   async (req: Request, res: Response) => {
@@ -93,13 +93,13 @@ export const changeTrackStatus = catchAsync(
       success: true,
       data: track,
     });
-  }
+  },
 );
 // 6. Retry Transcode (Tính năng bạn vừa thêm)
 export const retryTranscode = catchAsync(
   async (req: Request, res: Response) => {
     const { id } = req.params;
-
+    const currentUser = req.user ? (req.user as IUser) : undefined;
     // Gọi Service logic
     const track = await trackService.retryTranscode(id);
 
@@ -111,7 +111,7 @@ export const retryTranscode = catchAsync(
         status: track.status,
       },
     });
-  }
+  },
 );
 export const bulkUpdateTracks = catchAsync(
   async (req: Request, res: Response) => {
@@ -122,7 +122,7 @@ export const bulkUpdateTracks = catchAsync(
     const result = await trackService.bulkUpdateTracks(
       req.user as IUser,
       trackIds,
-      updates
+      updates,
     );
 
     // 3. Trả về kết quả
@@ -134,7 +134,7 @@ export const bulkUpdateTracks = catchAsync(
         modified: result.modifiedCount,
       },
     });
-  }
+  },
 );
 export const getTopChart = async (req: Request, res: Response) => {
   try {

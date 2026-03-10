@@ -1,12 +1,11 @@
 import cron from "node-cron";
-import redis from "../config/redis";
+import { cacheRedis } from "../config/redis"; // 🔥 FIX 1: Dùng đúng ống cacheRedis
 import Track from "../models/Track";
 
 let isSyncing = false;
 const BATCH_SIZE = 500;
 
 export const startViewSyncJob = () => {
-  // Config timezone để chạy đúng giờ VN nếu cần, hoặc để UTC cũng được nhưng phải nắm rõ
   cron.schedule(
     "*/5 * * * *",
     async () => {
@@ -22,16 +21,14 @@ export const startViewSyncJob = () => {
 
       try {
         // 2. Sử dụng Async Iterator (Cách chuẩn nhất để loop Stream)
-        const stream = redis.scanStream({
+        const stream = cacheRedis.scanStream({
+          // 🔥 FIX 1
           match: "track:views:*",
           count: 100,
         });
 
         let keysBatch: string[] = [];
 
-        // 🔥 THAY ĐỔI LỚN: Dùng vòng lặp for await thay vì .on('data')
-        // Node.js sẽ tự động đợi (await) xử lý xong mới lấy chunk tiếp theo.
-        // Không cần pause/resume thủ công -> Code an toàn hơn nhiều.
         for await (const resultKeys of stream) {
           if (resultKeys.length > 0) {
             keysBatch.push(...resultKeys);
@@ -59,54 +56,54 @@ export const startViewSyncJob = () => {
       }
     },
     {
-      timezone: "Asia/Ho_Chi_Minh", // Thêm cái này cho chắc
-    }
+      timezone: "Asia/Ho_Chi_Minh",
+    },
   );
 };
 
 /**
- * Hàm xử lý Batch (Giữ nguyên logic của bạn vì đã rất tốt)
+ * Hàm xử lý Batch (Nguyên bản logic của bạn rất tốt)
  */
 async function processBatch(keys: string[]) {
   if (keys.length === 0) return;
 
   try {
-    const values = await redis.mget(keys);
+    const values = await cacheRedis.mget(keys); // 🔥 FIX 1
     const mongoOps = [];
-    const redisPipeline = redis.pipeline();
+    const redisPipeline = cacheRedis.pipeline(); // 🔥 FIX 1
 
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i];
       const viewStr = values[i];
-      const views = parseInt(viewStr || "0");
+      const views = parseInt(viewStr || "0", 10);
 
       if (views > 0) {
         // track:views:ID -> lấy ID
         const trackId = key.split(":")[2];
 
-        // Chuẩn bị update Mongo
-        mongoOps.push({
-          updateOne: {
-            filter: { _id: trackId },
-            update: { $inc: { playCount: views } },
-          },
-        });
+        // 🔥 FIX 2: Bọc bảo vệ, check chuẩn MongoID trước khi đẩy vào BulkWrite
+        if (trackId && /^[0-9a-fA-F]{24}$/.test(trackId)) {
+          // Chuẩn bị update Mongo
+          mongoOps.push({
+            updateOne: {
+              filter: { _id: trackId },
+              // Cộng đồng bộ cả playCount và totalPlays để không bị lệch Data
+              update: { $inc: { playCount: views, totalPlays: views } },
+            },
+          });
 
-        // Trừ view Redis
-        redisPipeline.decrby(key, views);
+          // Trừ view Redis (Chống Race Condition hoàn hảo)
+          redisPipeline.decrby(key, views);
+        }
       }
     }
 
     if (mongoOps.length > 0) {
-      // Chạy song song Mongo và Redis để tiết kiệm thời gian
-      // Dùng Promise.allSettled để nếu Mongo lỗi thì Redis không bị ảnh hưởng (hoặc ngược lại)
-      // Nhưng logic an toàn nhất là: Mongo xong -> Mới trừ Redis.
-
+      // Chạy Mongo xong rồi mới chạy Redis để lỡ Mongo sập, view vẫn còn nguyên trên Redis
       await Track.bulkWrite(mongoOps);
       await redisPipeline.exec();
     }
   } catch (error) {
     console.error(`❌ [SyncView] Batch failed (Redis keys kept safe):`, error);
-    // Không throw error để vòng lặp for-await bên trên tiếp tục chạy batch kế tiếp
   }
 }

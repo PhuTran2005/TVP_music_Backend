@@ -16,8 +16,6 @@ const validate =
         params: req.params,
       });
 
-      // 2. 🔥 FIX LỖI "Getter only": KHÔNG dùng dấu = mà dùng Object.assign
-
       // A. Xử lý BODY (Thường gán đè được, nhưng cẩn thận vẫn tốt hơn)
       if (validatedData.body) {
         req.body = validatedData.body;
@@ -64,11 +62,11 @@ const validate =
           filesToDelete.forEach((file) => {
             if (file.key) {
               deleteFromB2(file.key).catch((err) =>
-                console.error("Cleanup B2 failed:", err)
+                console.error("Cleanup B2 failed:", err),
               );
             } else if (file.filename) {
               deleteFromCloudinary(file.filename).catch((err) =>
-                console.error("Cleanup Cloudinary failed:", err)
+                console.error("Cleanup Cloudinary failed:", err),
               );
             }
           });

@@ -1,6 +1,5 @@
 import { Request, Response } from "express";
 import analyticsService from "../services/analytics.service";
-import { startViewSyncJob } from "../cron/sync-views";
 
 class AnalyticsController {
   /**
@@ -9,39 +8,41 @@ class AnalyticsController {
    */
   async getRealtimeStats(req: Request, res: Response) {
     try {
-      // Gọi service lấy data từ Redis
+      // Gọi service lấy data từ Redis & DB
       const stats = await analyticsService.getStats();
 
       return res.status(200).json({
         success: true,
-        data: stats, // { activeUsers, nowListening, trending }
+        data: stats, // Gồm activeUsers, nowListening, trending, geoData...
       });
     } catch (error) {
-      console.error("Analytics Controller Error:", error);
+      console.error("❌ Analytics Controller Error:", error);
       return res.status(500).json({
         success: false,
-        message: "Internal Server Error",
+        message: "Lỗi máy chủ khi lấy dữ liệu thống kê.",
       });
     }
   }
 
   /**
    * [POST] /api/analytics/sync-now
-   * (Optional) API cho Admin bấm nút "Sync Ngay" thủ công
-   * Thay vì đợi Cronjob 5 phút
+   * (Dành cho Admin) Ép hệ thống xả Buffer (RAM) xuống Database ngay lập tức
    */
   async forceSyncViews(req: Request, res: Response) {
     try {
-      // Trigger logic sync thủ công (bạn cần tách hàm logic ra khỏi cron schedule một chút để gọi được ở đây)
-      // Ở đây ví dụ gọi hàm flushData hoặc logic sync tương đương
-      // await analyticsService.forceFlush(); // Giả sử bạn public hàm này
+      // Gọi hàm ép Flush (cần thêm hàm này bên service)
+      await analyticsService.forceFlush();
 
       return res.status(200).json({
         success: true,
-        message: "Sync process triggered successfully",
+        message: "Đã đồng bộ dữ liệu thống kê xuống Database thành công!",
       });
     } catch (error) {
-      return res.status(500).json({ success: false, message: "Sync failed" });
+      console.error("❌ Force Sync Error:", error);
+      return res.status(500).json({
+        success: false,
+        message: "Đồng bộ thất bại, vui lòng thử lại sau.",
+      });
     }
   }
 }

@@ -8,7 +8,6 @@ const passwordRule = z
 const emailRule = z.string().trim().email("Email không hợp lệ").toLowerCase();
 
 // --- SCHEMAS ---
-
 export const registerSchema = z.object({
   body: z.object({
     fullName: z.string().trim().min(2, "Họ tên quá ngắn").max(50),
@@ -31,8 +30,6 @@ export const verifyEmailSchema = z.object({
 });
 
 export const refreshTokenSchema = z.object({
-  // Cho phép body rỗng (để Web dùng Cookie)
-  // Nhưng nếu có body thì refreshToken phải là string
   body: z.object({
     refreshToken: z.string().optional(),
   }),

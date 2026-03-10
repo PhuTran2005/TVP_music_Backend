@@ -36,7 +36,7 @@ export const updateGenre = catchAsync(async (req: Request, res: Response) => {
   const result = await genreService.updateGenre(
     req.params.id,
     req.body,
-    req.file
+    req.file,
   );
 
   res.status(httpStatus.OK).json({
@@ -56,7 +56,7 @@ export const toggleGenreStatus = catchAsync(
       message: result.isActive ? "Đã kích hoạt thể loại" : "Đã ẩn thể loại",
       data: result,
     });
-  }
+  },
 );
 
 // 5. DELETE GENRE (Admin - Xóa vĩnh viễn)
@@ -76,5 +76,15 @@ export const getGenreDetail = catchAsync(
       success: true,
       data: genre,
     });
-  }
+  },
 );
+// genre.controller.ts
+export const getTree = catchAsync(async (req, res) => {
+  const result = await genreService.getGenreTree();
+  res.status(httpStatus.OK).json({
+    success: true,
+    data: result,
+  });
+});
+
+// genre.route.ts

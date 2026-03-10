@@ -10,7 +10,7 @@ export const createAlbum = catchAsync(async (req: Request, res: Response) => {
   const album = await albumService.createAlbum(
     req.user as IUser,
     req.body,
-    req.file
+    req.file,
   );
 
   res.status(httpStatus.CREATED).json({
@@ -24,7 +24,7 @@ export const createAlbum = catchAsync(async (req: Request, res: Response) => {
 export const getAlbums = catchAsync(async (req: Request, res: Response) => {
   // Cast Type chuẩn từ Zod (req.query đã được validate & coerce bởi middleware)
   const filter = req.query as unknown as AlbumFilterInput;
-
+  console.log("Received filter from query:", filter); // Debug log
   const result = await albumService.getAlbums(filter);
 
   res.status(httpStatus.OK).json({
@@ -45,14 +45,14 @@ export const getAlbumDetail = catchAsync(
     const album = await albumService.getAlbumDetail(
       req.params.id,
       currentUserId,
-      userRole
+      userRole,
     );
 
     res.status(httpStatus.OK).json({
       success: true,
       data: album,
     });
-  }
+  },
 );
 
 // 4. UPDATE ALBUM
@@ -61,7 +61,7 @@ export const updateAlbum = catchAsync(async (req: Request, res: Response) => {
     req.params.id,
     req.user as IUser,
     req.body,
-    req.file
+    req.file,
   );
 
   res.status(httpStatus.OK).json({

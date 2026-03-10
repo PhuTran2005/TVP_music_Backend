@@ -1,74 +1,99 @@
 import slugify from "slugify";
-import { Model } from "mongoose";
+import { Model, Types } from "mongoose";
 
 /**
- * Tạo slug cơ bản từ chuỗi
- * VD: "Sơn Tùng M-TP" -> "son-tung-m-tp"
+ * 1. Tạo slug cơ bản
+ * Đã fix: Trả về fallback nếu chuỗi gốc bị strip hết thành rỗng
  */
 export const stringToSlug = (str: string): string => {
-  return slugify(str, {
-    lower: true, // Chuyển thành chữ thường
-    locale: "vi", // Hỗ trợ tiếng Việt chuẩn
-    strict: true, // Loại bỏ ký tự đặc biệt (chỉ giữ lại a-z, 0-9, -)
-    trim: true, // Cắt khoảng trắng đầu cuối
+  const slug = slugify(str, {
+    lower: true,
+    locale: "vi",
+    strict: true,
+    trim: true,
   });
+
+  // Nếu chuỗi toàn ký tự đặc biệt -> sinh random để không bị lỗi rỗng
+  return slug || `untitled-${Math.random().toString(36).substring(2, 8)}`;
 };
 
 /**
- * Tạo Slug Duy Nhất (Check DB để không trùng)
- * @param model Model Mongoose (User, Track, Album...)
- * @param fieldName Tên trường muốn tạo slug từ đó (VD: 'fullName', 'title')
- * @param fieldValue Giá trị gốc (VD: "Trần Văn Phú")
- * @returns Slug duy nhất (VD: "tran-van-phu" hoặc "tran-van-phu-1")
+ * 2. Tạo Slug Duy Nhất Tối Ưu (Fix Performance & Hỗ trợ Update)
+ * Thay vì lặp N lần, ta dùng Regex tìm thằng to nhất và +1.
  */
 export const generateUniqueSlug = async (
   model: Model<any>,
   fieldValue: string,
-  slugField: string = "slug" // Tên trường lưu slug trong DB
+  excludeId?: string | Types.ObjectId, // Dùng khi Update (bỏ qua ID hiện tại)
+  slugField: string = "slug",
 ): Promise<string> => {
-  // 1. Tạo slug gốc
-  const originalSlug = stringToSlug(fieldValue);
-  let uniqueSlug = originalSlug;
-  let counter = 1;
+  const baseSlug = stringToSlug(fieldValue);
 
-  // 2. Vòng lặp kiểm tra trùng
-  // Tìm xem trong DB đã có thằng nào có slug này chưa?
-  while (await model.findOne({ [slugField]: uniqueSlug })) {
-    // Nếu trùng -> Thêm số vào đuôi
-    uniqueSlug = `${originalSlug}-${counter}`;
-    counter++;
+  // Tạo query: Tìm chính nó hoặc bỏ qua chính nó (nếu đang Edit)
+  const query: any = {
+    [slugField]: new RegExp(`^${baseSlug}(-[0-9]+)?$`, "i"),
+  };
+  if (excludeId) {
+    query._id = { $ne: excludeId };
   }
 
-  return uniqueSlug;
+  // Lấy TẤT CẢ các slug giống baseSlug
+  const existingDocs = await model.find(query).select(slugField).lean();
+
+  if (existingDocs.length === 0) {
+    return baseSlug; // Chưa ai dùng, lấy luôn
+  }
+
+  // Tìm hậu tố (số) lớn nhất
+  let maxSuffix = 0;
+  existingDocs.forEach((doc: any) => {
+    const slugStr = doc[slugField];
+    if (slugStr === baseSlug) return;
+
+    // Tách phần số ở đuôi (VD: "nhac-tre-15" -> "15")
+    const suffix = parseInt(slugStr.replace(`${baseSlug}-`, ""), 10);
+    if (!isNaN(suffix) && suffix > maxSuffix) {
+      maxSuffix = suffix;
+    }
+  });
+
+  // Trả về slug mới bằng Max + 1 (Chỉ tốn đúng 1 query DB)
+  return `${baseSlug}-${maxSuffix + 1}`;
 };
 
 /**
- * Tạo Slug kèm Short ID (Đảm bảo 100% không trùng)
- * @param model Model Mongoose để check
- * @param fieldValue Giá trị gốc (VD: Title bài hát)
+ * 3. Tạo Slug kèm Short ID
+ * Đã fix: Hỗ trợ excludeId khi Update
  */
 export const generateSafeSlug = async (
   model: Model<any>,
-  fieldValue: string
+  fieldValue: string,
+  excludeId?: string | Types.ObjectId,
 ): Promise<string> => {
   const baseSlug = stringToSlug(fieldValue);
+
+  // KIỂM TRA NHANH: Nếu baseSlug chưa ai dùng, ta lấy luôn baseSlug (Tốt cho SEO)
+  const query: any = { slug: baseSlug };
+  if (excludeId) query._id = { $ne: excludeId };
+
+  const isUsed = await model.exists(query);
+  if (!isUsed) return baseSlug;
+
+  // Nếu đã có người dùng, lúc này mới bắt đầu gắn Random ID
   let uniqueSlug = "";
   let isDuplicate = true;
 
-  // Vòng lặp check trùng
   while (isDuplicate) {
-    // 1. Tạo ngẫu nhiên 6 ký tự
     const shortId = Math.random().toString(36).substring(2, 8);
     uniqueSlug = `${baseSlug}-${shortId}`;
 
-    // 2. Hỏi Database xem có ai dùng chưa
-    const existing = await model.exists({ slug: uniqueSlug }); // Dùng .exists() nhanh hơn .findOne()
+    const randomQuery: any = { slug: uniqueSlug };
+    if (excludeId) randomQuery._id = { $ne: excludeId };
 
-    // 3. Nếu không tìm thấy -> Thoát vòng lặp
+    const existing = await model.exists(randomQuery);
     if (!existing) {
       isDuplicate = false;
     }
-    // Nếu tìm thấy (trùng) -> Vòng lặp chạy lại, random số mới
   }
 
   return uniqueSlug;

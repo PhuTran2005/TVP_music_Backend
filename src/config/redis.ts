@@ -3,47 +3,68 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
-// 1. Hàm lấy URL
-export const getRedisUrl = () => {
-  if (process.env.REDIS_URL) return process.env.REDIS_URL;
-  return "redis://localhost:6379";
+// Helper: Tự động bật TLS nếu URL là rediss://
+const getTlsConfig = (url: string) => {
+  return url.startsWith("rediss://")
+    ? { rejectUnauthorized: false }
+    : undefined;
 };
 
-const isRedisCloud = getRedisUrl().startsWith("rediss://");
+// =========================================================
+// 1. CACHE REDIS (Dùng cho API - Kết nối Upstash)
+// =========================================================
+const cacheUrl = process.env.UPSTASH_REDIS_URL || "redis://localhost:6379";
 
-// 2. Config
-export const redisConfig: RedisOptions = {
-  lazyConnect: true, // Server tự gọi connect() thủ công
-  maxRetriesPerRequest: null, // Bắt buộc cho BullMQ
+export const cacheRedis = new Redis(cacheUrl, {
+  lazyConnect: true,
+  retryStrategy: (times) => Math.min(times * 50, 2000),
+  tls: getTlsConfig(cacheUrl),
+});
+
+cacheRedis.on("connect", () =>
+  console.log("✅ [Cache] Upstash Redis connected"),
+);
+cacheRedis.on("error", (err) =>
+  console.error("❌ [Cache] Error:", err.message),
+);
+
+// =========================================================
+// 2. QUEUE REDIS (Dùng cho BullMQ - Kết nối Redis Cloud)
+// =========================================================
+const queueUrl = process.env.QUEUE_REDIS_URL || "redis://localhost:6380";
+
+export const queueRedis = new Redis(queueUrl, {
+  lazyConnect: true,
+  maxRetriesPerRequest: null, // 🔥 BẮT BUỘC: BullMQ yêu cầu phải là null
   enableReadyCheck: false,
   retryStrategy: (times) => Math.min(times * 50, 2000),
-  keepAlive: 10000,
-  family: 4,
-  ...(isRedisCloud && {
-    tls: {
-      rejectUnauthorized: false,
-    },
-  }),
-};
+  tls: getTlsConfig(queueUrl),
+});
 
-// 3. Khởi tạo Client
-const redisClient = new Redis(getRedisUrl(), redisConfig);
+queueRedis.on("connect", () => console.log("🟢 [Queue] Redis Cloud connected"));
+queueRedis.on("error", (err) =>
+  console.error("🔴 [Queue] Error:", err.message),
+);
 
-// 4. Events Logging
-redisClient.on("connect", () => console.log("✅ Redis connected"));
-redisClient.on("ready", () => console.log("✅ Redis ready"));
-redisClient.on("error", (err) => console.error("❌ Redis Error:", err));
-redisClient.on("reconnecting", () => console.log("⚠️ Redis reconnecting..."));
-
-// 5. Export
+// =========================================================
+// 3. Hàm khởi động chung (Gọi ở server.ts)
+// =========================================================
 export const connectRedis = async () => {
   try {
-    if (redisClient.status === "ready") return;
-    await redisClient.connect();
+    const promises = [];
+
+    // 🔥 FIX LỖI CRASH: Chỉ gọi connect() nếu trạng thái đang "ngủ" (wait)
+    if (cacheRedis.status === "wait") {
+      promises.push(cacheRedis.connect());
+    }
+
+    if (queueRedis.status === "wait") {
+      promises.push(queueRedis.connect());
+    }
+
+    await Promise.all(promises);
   } catch (error) {
     console.error("Redis Connection Failed");
     throw error;
   }
 };
-
-export default redisClient;

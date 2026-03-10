@@ -21,6 +21,7 @@ const router = express.Router();
 // Lấy danh sách (Validate query params như page, limit...)
 router.get("/", validate(getGenresSchema), genreController.getGenres);
 // GET /api/genres/:slug
+router.get("/tree", genreController.getTree);
 router.get("/:slug", genreController.getGenreDetail);
 // ==========================================
 // 🔴 ADMIN ONLY ROUTES
@@ -34,7 +35,7 @@ router.post(
   "/",
   uploadImages.single("image"),
   validate(createGenreSchema),
-  genreController.createGenre
+  genreController.createGenre,
 );
 
 // Toggle Status (Active/Inactive)
@@ -47,7 +48,7 @@ router
     // Đổi PUT -> PATCH cho đúng chuẩn update 1 phần
     uploadImages.single("image"),
     validate(updateGenreSchema),
-    genreController.updateGenre
+    genreController.updateGenre,
   )
   .delete(genreController.deleteGenre);
 

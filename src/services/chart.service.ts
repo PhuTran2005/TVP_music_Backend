@@ -1,27 +1,29 @@
 import PlayLog from "../models/PlayLog";
-import Track from "../models/Track"; // 🔥 Import Track để query fallback
-import redisClient from "../config/redis";
+import Track from "../models/Track";
+import { cacheRedis } from "../config/redis"; // Giả sử bạn dùng cacheRedis từ setup trước
 
 const CACHE_KEY = "chart:live:top100";
-const CACHE_TTL = 30;
+const CACHE_TTL = 30; // Cache 30 giây cho Realtime
 
 export const getRealtimeChart = async () => {
   // 1. Lấy từ Redis (Fast Path)
   try {
-    const cached = await redisClient.get(CACHE_KEY);
-    if (cached) return JSON.parse(cached);
+    const cached = await cacheRedis.get(CACHE_KEY);
+    if (cached) return JSON.parse(cached); // Bây giờ đã an toàn vì ta cache toàn bộ response
   } catch (e) {
-    /* ignore */
+    console.error("Redis Cache GET Error", e);
   }
+
   const now = new Date();
   const startTime = new Date(now.getTime() - 24 * 60 * 60 * 1000);
 
-  // Đây là mảng các bài có người nghe thật trong 24h qua
+  // 2. QUERY REALTIME TRACKS (Có bọc chống bài rác)
   const realtimeTracks = await PlayLog.aggregate([
     { $match: { listenedAt: { $gte: startTime } } },
     { $group: { _id: "$trackId", score: { $sum: 1 } } },
     { $sort: { score: -1 } },
     { $limit: 100 },
+
     // Lookup Track
     {
       $lookup: {
@@ -32,6 +34,27 @@ export const getRealtimeChart = async () => {
       },
     },
     { $unwind: "$track" },
+
+    // Lọc bài rác
+    {
+      $match: {
+        "track.isDeleted": false,
+        "track.isPublic": true,
+        "track.status": "ready",
+      },
+    },
+
+    // 🔥 FIX CHI TIẾT ALBUM: Lookup bảng albums
+    {
+      $lookup: {
+        from: "albums", // Tên collection chứa album
+        localField: "track.album",
+        foreignField: "_id",
+        as: "albumDetails",
+      },
+    },
+    { $unwind: { path: "$albumDetails", preserveNullAndEmptyArrays: true } },
+
     // Lookup Artist
     {
       $lookup: {
@@ -42,33 +65,33 @@ export const getRealtimeChart = async () => {
       },
     },
     { $unwind: { path: "$artist", preserveNullAndEmptyArrays: true } },
-    // Format giống cấu trúc chung
-    // ... các đoạn code trước giữ nguyên
 
-    // B6: Format Output chuẩn
+    // Format Output
     {
       $project: {
         _id: "$track._id",
         title: "$track.title",
         slug: "$track.slug",
-        duration: "$track.duration", // Lấy thêm duration
-        album: "$track.album", // Lấy thêm album
+        duration: "$track.duration",
+        // Lấy từ albumDetails vừa lookup được
+        album: {
+          _id: "$albumDetails._id",
+          title: "$albumDetails.title", // Thường album dùng field 'title' thay vì 'name'
+          slug: "$albumDetails.slug",
+        },
         coverImage: "$track.coverImage",
-        fileUrl: "$track.hlsUrl", // Ưu tiên HLS, hoặc track.fileUrl tùy model
+        hlsUrl: "$track.hlsUrl",
         featuringArtists: "$track.featuringArtists",
-
-        // 🔥 FIX QUAN TRỌNG: Lấy từ field "artist" đã lookup, không phải trong "track"
+        playCount: "$track.playCount",
         artist: {
           name: "$artist.name",
           _id: "$artist._id",
-          avatar: "$artist.avatar", // Lấy thêm avatar nếu cần
+          avatar: "$artist.avatar",
+          slug: "$artist.slug",
         },
-
-        score: 1, // Lấy biến score từ stage $group
+        score: "$score",
       },
     },
-
-    // ... các đoạn code sau giữ nguyên
   ]);
 
   // 3. LOGIC FALLBACK (Lấp đầy nếu thiếu)
@@ -76,70 +99,79 @@ export const getRealtimeChart = async () => {
 
   if (finalTracks.length < 100) {
     const needed = 100 - finalTracks.length;
-    // Lấy danh sách ID đã có để loại trừ
     const existingIds = finalTracks.map((t) => t._id);
 
-    // Query lấy thêm các bài Hot nhất toàn thời gian (hoặc mới nhất)
     const fallbackTracks = await Track.find({
-      _id: { $nin: existingIds }, // Không lấy trùng bài đã có
+      _id: { $nin: existingIds },
       isDeleted: false,
-      isPublic: true, // Chỉ lấy bài công khai
+      isPublic: true,
+      status: "ready", // 🔥 Bắt buộc bài phải sẵn sàng
     })
-      .sort({ playCount: -1 }) // 🔥 Ưu tiên bài nhiều view nhất từ trước tới nay
-      // .sort({ createdAt: -1 }) // Hoặc ưu tiên bài mới nhất (tùy bạn chọn)
+      .sort({ playCount: -1 })
       .limit(needed)
-      .populate("artist", "name") // Populate artist lấy name
+      .populate("artist", "name avatar _id")
       .lean();
 
-    // Map dữ liệu fallback cho khớp cấu trúc với realtimeTracks
     const formattedFallback = fallbackTracks.map((t: any) => ({
       _id: t._id,
       title: t.title,
       slug: t.slug,
       duration: t.duration,
-      album: t.album,
+      album: {
+        name: t.album?.name,
+        slug: t.album?.slug,
+        _id: t.album?._id,
+      },
       coverImage: t.coverImage,
-      fileUrl: t.hlsUrl || t.fileUrl,
+      hlsUrl: t.hlsUrl,
+      trackUrl: t.trackUrl,
       featuringArtists: t.featuringArtists,
-      artist: { name: t.artist?.name, _id: t.artist?._id },
-      score: 0, // 🔥 Score 0 để biết đây là bài "độn" vào
+      playCount: t.playCount,
+      artist: {
+        name: t.artist?.name,
+        _id: t.artist?._id,
+        avatar: t.artist?.avatar,
+      },
+      score: 0,
     }));
 
-    // Gộp lại
     finalTracks = [...finalTracks, ...formattedFallback];
   }
+
+  // 4. GET CHART DATA CHO TOP 3
   const top3Ids = finalTracks.slice(0, 3).map((t) => t._id);
   const chartData = await getChartDataForTop3(top3Ids, startTime);
+
   const responseData = {
-    items: finalTracks, // Danh sách bài hát
-    chart: chartData, // Dữ liệu để vẽ biểu đồ
+    items: finalTracks,
+    chart: chartData,
   };
-  // 4. Set Cache
-  redisClient
-    .setex(CACHE_KEY, CACHE_TTL, JSON.stringify(finalTracks))
-    .catch((err) => console.error("Redis Cache Error", err));
+
+  // 🔥 FIX 1: Cache TOÀN BỘ responseData, không chỉ finalTracks
+  cacheRedis
+    .setex(CACHE_KEY, CACHE_TTL, JSON.stringify(responseData))
+    .catch((err) => console.error("Redis Cache SET Error", err));
 
   return responseData;
 };
+
 /**
  * Helper: Tính lượt nghe theo giờ cho Top 3
- * Output: [{ time: "14:00", top1: 10, top2: 5, top3: 2 }, ...]
  */
 const getChartDataForTop3 = async (top3Ids: any[], startTime: Date) => {
   if (top3Ids.length === 0) return [];
 
-  // 1. Aggregate gom nhóm theo Giờ và TrackID
   const rawChart = await PlayLog.aggregate([
     {
       $match: {
-        trackId: { $in: top3Ids }, // Chỉ lấy log của Top 3
+        trackId: { $in: top3Ids },
         listenedAt: { $gte: startTime },
       },
     },
     {
       $project: {
         trackId: 1,
-        // Lấy giờ (0-23) theo múi giờ Việt Nam (+7)
+        // Ép múi giờ về +07:00 trong Database
         hour: { $hour: { date: "$listenedAt", timezone: "+07:00" } },
       },
     },
@@ -151,28 +183,22 @@ const getChartDataForTop3 = async (top3Ids: any[], startTime: Date) => {
     },
   ]);
 
-  // 2. Map dữ liệu thô sang format Frontend cần
-  // Tạo khung 24 giờ qua
   const chartPoints = [];
-  const nowHour = new Date().getHours();
+
+  // 🔥 FIX 2: Bắt buộc lấy giờ hiện tại theo UTC+7, bất chấp server đang ở đâu
+  const now = new Date();
+  const nowHour = (now.getUTCHours() + 7) % 24;
 
   for (let i = 0; i < 24; i++) {
-    // Tính giờ quá khứ: Ví dụ bây giờ 10h -> lùi lại: 9h, 8h...
-    // i=0 là 24h trước, i=23 là giờ hiện tại (để vẽ từ trái qua phải)
     const targetHour = (nowHour - (23 - i) + 24) % 24;
-
     const point: any = { time: `${targetHour}:00` };
 
-    // Tìm score của từng track trong Top 3 tại giờ này
     top3Ids.forEach((id, index) => {
       const found = rawChart.find(
         (item) =>
           item._id.trackId.toString() === id.toString() &&
-          item._id.hour === targetHour
+          item._id.hour === targetHour,
       );
-      // Tích lũy điểm (Accumulate) hay điểm từng giờ (Per Hour)?
-      // ZingMP3 thường hiển thị "Lượt nghe tại thời điểm đó" -> Dùng count
-      // Nếu muốn hiển thị "Tổng tích lũy" -> Cần cộng dồn
       point[`top${index + 1}`] = found ? found.count : 0;
     });
 

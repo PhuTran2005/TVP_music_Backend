@@ -1,173 +1,213 @@
 import { Worker, Job } from "bullmq";
-import IORedis from "ioredis";
-import { getRedisUrl, redisConfig } from "../config/redis";
+import { queueRedis } from "../config/redis";
 import Track from "../models/Track";
+import mongoose from "mongoose";
 import ffmpeg from "fluent-ffmpeg";
 import ffmpegPath from "ffmpeg-static";
 import path from "path";
 import fs from "fs";
 import axios from "axios";
+import { pipeline } from "stream/promises";
 import dotenv from "dotenv";
-import { uploadToB2 } from "../utils/b2Upload"; // Import hàm upload B2 mới
+import { uploadToB2 } from "../utils/b2Upload";
 
 dotenv.config();
 
+// Đảm bảo ffmpegPath tồn tại
 if (ffmpegPath) {
   ffmpeg.setFfmpegPath(ffmpegPath);
 }
 
-// Helper: Download file từ B2 (Tăng timeout vì B2 có thể chậm hơn Cloudinary)
+// KẾT NỐI DB VỚI CẤU HÌNH TRÁNH DISCONNECT
+mongoose
+  .connect(process.env.MONGO_URI as string, {
+    serverSelectionTimeoutMS: 5000,
+  })
+  .then(() => console.log("📦 Worker connected to MongoDB"))
+  .catch((err) => console.error("❌ Worker DB Error:", err));
+
+// =========================================================
+// HELPER FUNCTIONS
+// =========================================================
+
 async function downloadFile(url: string, outputPath: string) {
-  const writer = fs.createWriteStream(outputPath);
   try {
+    // Trim và Encode URL để tránh lỗi ký tự đặc biệt/khoảng trắng
+    const cleanUrl = encodeURI(url.trim().replace(/[\n\r]/g, ""));
     const response = await axios({
-      url,
+      url: cleanUrl,
       method: "GET",
       responseType: "stream",
-      timeout: 300000, // 60s timeout
+      timeout: 300000, // 5 phút
     });
-    response.data.pipe(writer);
-
-    return new Promise((resolve, reject) => {
-      writer.on("finish", () => resolve(true));
-      writer.on("error", (err) => reject(err));
-    });
-  } catch (error) {
-    if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath); // Xóa file lỗi
-    throw error;
+    await pipeline(response.data, fs.createWriteStream(outputPath));
+    return true;
+  } catch (error: any) {
+    if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
+    throw new Error(`Download failed: ${error.message}`);
   }
 }
 
-// Helper: Lấy thời lượng
 const getDuration = (filePath: string): Promise<number> => {
   return new Promise((resolve) => {
     ffmpeg.ffprobe(filePath, (err, metadata) => {
       if (err) return resolve(0);
-      const durationSec = metadata.format.duration || 0;
-      resolve(Math.ceil(durationSec));
+      resolve(Math.ceil(metadata.format.duration || 0));
     });
   });
 };
 
-// --- REDIS CONNECTION ---
-const connection = new IORedis(getRedisUrl(), {
-  ...redisConfig,
-  maxRetriesPerRequest: null,
-});
+async function uploadConcurrently(
+  files: string[],
+  tmpDir: string,
+  targetFolder: string,
+  concurrencyLimit: number = 5,
+) {
+  let m3u8Key = "";
+  // Tạo pool công việc
+  const queue = [...files];
 
+  const workerPool = async () => {
+    while (queue.length > 0) {
+      const file = queue.shift();
+      if (!file) continue;
+
+      let retries = 3;
+      while (retries > 0) {
+        try {
+          const key = await uploadToB2(
+            path.join(tmpDir, file),
+            file,
+            targetFolder,
+          );
+          if (file.endsWith("index.m3u8")) m3u8Key = key;
+          break; // Thành công thì thoát vòng lặp retry
+        } catch (err: any) {
+          retries--;
+          if (retries === 0)
+            throw new Error(`Upload failed for ${file}: ${err.message}`);
+          await new Promise((r) => setTimeout(r, 2000)); // Đợi 2s thử lại
+        }
+      }
+    }
+  };
+
+  await Promise.all(Array(concurrencyLimit).fill(null).map(workerPool));
+  return m3u8Key;
+}
+
+// =========================================================
+// MAIN WORKER ENGINE
+// =========================================================
 const worker = new Worker(
   "audio-transcoding",
   async (job: Job) => {
     if (job.name !== "transcode") return;
 
-    // folderPath giờ không quan trọng vì ta sẽ tự định nghĩa cấu trúc folder B2
     const { trackId, fileUrl } = job.data;
-    console.log(`⚙️ [Worker] Processing Track: ${trackId}`);
+    console.log(`\n⚙️ [Worker] Processing Job ${job.id} | Track: ${trackId}`);
 
-    const tmpDir = path.join(__dirname, "../../tmp", trackId);
-    if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
-
-    // Sửa lại đoạn lấy inputPath
-    const ext = path.extname(job.data.fileName) || ".mp3"; // Lấy đuôi từ tên file gốc (cần gửi fileName trong job data)
-    const inputPath = path.join(tmpDir, `input${ext}`);
-    const outputHlsPath = path.join(tmpDir, "index.m3u8");
-    const segmentFilename = "segment_%03d.ts"; // Định dạng tên segment: segment_001.ts
+    // Tạo thư mục tạm an toàn
+    const tmpDir = path.resolve(__dirname, "../../tmp", trackId);
 
     try {
-      // 1. Update Status
+      // --- 1. VALIDATION & PATH EXTRACTION ---
+      if (!fileUrl) throw new Error("fileUrl is missing in job data");
+
+      const bucketName = process.env.B2_BUCKET_NAME?.trim();
+      if (!bucketName)
+        throw new Error("B2_BUCKET_NAME is not configured in .env");
+
+      const bucketMarker = `${bucketName}/`;
+      if (!fileUrl.includes(bucketMarker)) {
+        throw new Error(`URL does not contain bucket name: ${bucketName}`);
+      }
+
+      const relativePath = fileUrl.split(bucketMarker)[1];
+      const pathParts = relativePath.split("/");
+      // Lấy tracks/folder-name
+      const trackFolderKey = `${pathParts[0]}/${pathParts[1]}`;
+
+      if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
+
+      const inputExt = path.extname(new URL(fileUrl).pathname) || ".mp3";
+      const inputPath = path.join(tmpDir, `input_file${inputExt}`);
+      const outputHlsPath = path.join(tmpDir, "index.m3u8");
+
       await Track.findByIdAndUpdate(trackId, { status: "processing" });
 
-      // 2. Download File từ B2
-      console.log(`⬇️ [${trackId}] Downloading from B2...`);
+      // --- 2. EXECUTION ---
+      console.log(` ⬇️ [1/4] Downloading original...`);
       await downloadFile(fileUrl, inputPath);
-
       const realDuration = await getDuration(inputPath);
-      console.log(`⏱️ Real Duration: ${realDuration}s`);
 
-      // 3. Transcode FFmpeg
-      console.log(`🔄 [${trackId}] Transcoding HLS...`);
+      console.log(` 🔄 [2/4] Transcoding HLS (${realDuration}s)...`);
       await new Promise((resolve, reject) => {
         ffmpeg(inputPath)
           .outputOptions([
+            "-profile:v baseline",
+            "-level 3.0",
+            "-start_number 0",
             "-hls_time 10",
             "-hls_list_size 0",
             "-f hls",
             "-c:a aac",
             "-b:a 128k",
-            `-hls_segment_filename ${path.join(tmpDir, segmentFilename)}`, // Quan trọng để tên file đẹp
+            `-hls_segment_filename ${path.join(tmpDir, "segment_%03d.ts")}`,
           ])
           .output(outputHlsPath)
           .on("end", () => resolve(true))
-          .on("error", (err) => reject(err))
+          .on("error", (err) =>
+            reject(new Error(`FFmpeg error: ${err.message}`)),
+          )
           .run();
       });
 
-      // 4. Upload to B2 (Thay thế Cloudinary)
-      // Cấu trúc folder: hls/<trackId>/...
-      const targetB2Folder = `hls/${trackId}`;
-      console.log(`⬆️ [${trackId}] Uploading to B2 (${targetB2Folder})...`);
-
-      const files = fs
+      console.log(` ⬆️ [3/4] Uploading to B2: ${trackFolderKey}/hls/`);
+      const filesList = fs
         .readdirSync(tmpDir)
         .filter((f) => f.endsWith(".ts") || f.endsWith(".m3u8"));
 
-      // Upload song song (Batch 5 file)
-      const CHUNK_SIZE = 5;
-      let m3u8Key = "";
+      const m3u8Key = await uploadConcurrently(
+        filesList,
+        tmpDir,
+        `${trackFolderKey}/hls`,
+        5,
+      );
 
-      for (let i = 0; i < files.length; i += CHUNK_SIZE) {
-        const chunk = files.slice(i, i + CHUNK_SIZE);
-        await Promise.all(
-          chunk.map(async (file) => {
-            const key = await uploadToB2(
-              path.join(tmpDir, file),
-              file,
-              targetB2Folder
-            );
-            if (file.endsWith("index.m3u8")) m3u8Key = key;
-          })
-        );
-        console.log(`   Uploaded batch ${Math.ceil((i + 1) / CHUNK_SIZE)}...`);
-      }
+      if (!m3u8Key) throw new Error("Playlist (m3u8) key not generated");
 
-      if (!m3u8Key) throw new Error("Failed to upload m3u8 playlist");
+      // --- 3. FINALIZING ---
+      const isDev = process.env.NODE_ENV !== "production";
+      const baseUrl = isDev
+        ? (process.env.B2_ENDPOINT || "").trim().replace(/\/$/, "")
+        : (process.env.CLOUDFLARE_DOMAIN || "").trim().replace(/\/$/, "");
 
-      // 5. Tạo URL cuối cùng (Kết hợp Endpoint B2)
-      // Endpoint: https://s3.us-west-004.backblazeb2.com/bucket-name
-      // Sau này Frontend sẽ replace domain này bằng CDN Cloudflare
-      const endpoint = process.env.B2_ENDPOINT || "";
-      const baseUrl = endpoint.replace(/\/$/, ""); // Bỏ dấu / cuối nếu có
-      const finalHlsUrl = `${baseUrl}/${process.env.B2_BUCKET_NAME}/${m3u8Key}`;
+      const finalHlsUrl = `${baseUrl}/${bucketName}/${m3u8Key}`;
 
-      // 6. Update DB
       await Track.findByIdAndUpdate(trackId, {
         status: "ready",
         hlsUrl: finalHlsUrl,
         duration: realDuration > 0 ? realDuration : job.data.duration || 0,
+        errorReason: "",
       });
 
-      console.log(`✅ [${trackId}] Finished Successfully!`);
+      console.log(`✅ [SUCCESS] Track ${trackId} ready!\n`);
+      return { hlsUrl: finalHlsUrl };
     } catch (error: any) {
-      console.error(`❌ [Job ${job.id}] Failed:`, error);
-
-      // 🔥 QUAN TRỌNG: LƯU LỖI VÀO DB
-      // Cắt ngắn lỗi nếu quá dài để tránh spam DB
-      const errorMessage = error.message || "Unknown error occurred";
-      const safeErrorMessage = errorMessage.substring(0, 500);
+      // Log đầy đủ Stack Trace ra Console để debug
+      console.error(`❌ [ERROR] Job ${job.id}:`, error.stack);
 
       await Track.findByIdAndUpdate(trackId, {
         status: "failed",
-        errorReason: safeErrorMessage, // <--- Lưu lý do vào đây
+        errorReason: error.message?.substring(0, 500),
       });
-
-      // Ném lỗi tiếp để BullMQ biết job này failed (để nó tính số lần retry)
-      throw error;
+      throw error; // Ném lỗi để BullMQ thực hiện Retry
     } finally {
-      // 7. Cleanup
+      // Dọn dẹp máy local sau khi xong
       if (fs.existsSync(tmpDir)) {
         try {
           fs.rmSync(tmpDir, { recursive: true, force: true });
-          console.log(`🧹 [${trackId}] Cleaned temp files`);
         } catch (e) {
           console.error("Cleanup error:", e);
         }
@@ -175,23 +215,30 @@ const worker = new Worker(
     }
   },
   {
-    connection,
-    concurrency: 1,
-    limiter: {
-      max: 10,
-      duration: 1000,
-    },
-  }
+    connection: queueRedis,
+    concurrency: 1, // Laptop chỉ nên xử lý 1 file/lần để tránh treo máy
+    limiter: { max: 10, duration: 5000 },
+    drainDelay: 10,
+    stalledInterval: 30000,
+  },
 );
 
-// Graceful Shutdown code... (Giữ nguyên)
+// SỰ KIỆN LOGGING CHI TIẾT
+worker.on("active", (job) => console.log(`🚀 Job ${job.id} is active`));
+worker.on("completed", (job) => console.log(`🏆 Job ${job.id} completed`));
+worker.on("failed", (job, err) =>
+  console.log(`❌ Job ${job?.id} failed: ${err.message}`),
+);
+worker.on("error", (err) => console.error(`🚨 Worker error: ${err.message}`));
+
 const shutdown = async () => {
-  console.log("Closing worker...");
+  console.log("Shutting down worker...");
   await worker.close();
+  await mongoose.disconnect();
   process.exit(0);
 };
 
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
 
-export default worker;
+console.log("👷 Audio Transcode Worker is running...");

@@ -12,6 +12,7 @@ import {
   ChangePasswordInput,
   AdminCreateUserInput,
   AdminUpdateUserInput,
+  UserFilterInput,
 } from "../validations/user.validation";
 
 class UserService {
@@ -44,7 +45,7 @@ class UserService {
   async updateProfile(
     userId: string,
     data: UpdateProfileInput,
-    file?: Express.Multer.File
+    file?: Express.Multer.File,
   ) {
     const user = await User.findById(userId);
     if (!user) throw new ApiError(httpStatus.NOT_FOUND, "User not found");
@@ -79,7 +80,7 @@ class UserService {
     if (!user.password) {
       throw new ApiError(
         httpStatus.BAD_REQUEST,
-        "Tài khoản MXH không thể đổi mật khẩu"
+        "Tài khoản MXH không thể đổi mật khẩu",
       );
     }
 
@@ -87,7 +88,7 @@ class UserService {
     if (!isMatch) {
       throw new ApiError(
         httpStatus.BAD_REQUEST,
-        "Mật khẩu hiện tại không đúng"
+        "Mật khẩu hiện tại không đúng",
       );
     }
 
@@ -104,7 +105,7 @@ class UserService {
     if (currentUserId === targetId) {
       throw new ApiError(
         httpStatus.BAD_REQUEST,
-        "Không thể tự follow chính mình"
+        "Không thể tự follow chính mình",
       );
     }
 
@@ -148,32 +149,54 @@ class UserService {
   /**
    * 5. GET USERS (Admin)
    */
-  async getUsers(filter: {
-    page: number;
-    limit: number;
-    keyword?: string;
-    role?: string;
-  }) {
-    const { page, limit, keyword, role } = filter;
+  async getUsers(filter: UserFilterInput) {
+    const { page, limit, keyword, role, isActive, isVerified, sort } = filter;
     const skip = (page - 1) * limit;
 
     const query: any = {};
+
+    // 1. Keyword
     if (keyword) {
       query.$or = [
         { fullName: { $regex: keyword, $options: "i" } },
         { email: { $regex: keyword, $options: "i" } },
       ];
     }
-    if (role && ["user", "admin", "artist"].includes(role)) {
-      query.role = role;
+
+    // 2. Exact Matches
+    if (role) query.role = role;
+
+    // 🔥 SỬ DỤNG !== undefined VÌ BOOLEAN CÓ THỂ LÀ FALSE
+    if (isActive !== undefined) query.isActive = isActive;
+    if (isVerified !== undefined) query.isVerified = isVerified;
+
+    // 3. Sort Logic
+    let sortOption: any = { createdAt: -1 }; // Mặc định là newest
+
+    switch (sort) {
+      case "oldest":
+        sortOption = { createdAt: 1 };
+        break;
+      case "popular":
+        // Đảm bảo model User có field này nhé
+        sortOption = { followersCount: -1 };
+        break;
+      case "newest":
+        sortOption = { createdAt: -1 };
+        break;
+      case "name":
+        sortOption = { fullName: 1 }; // 🔥 Fix lỗi sai tên field
+        break;
     }
 
+    // 4. Execute
     const [users, total] = await Promise.all([
       User.find(query)
         .select("-password")
         .skip(skip)
         .limit(limit)
-        .sort({ createdAt: -1 }),
+        .sort(sortOption)
+        .lean(), // 🔥 Thêm .lean() để tối ưu hiệu năng đọc
       User.countDocuments(query),
     ]);
 
@@ -193,7 +216,7 @@ class UserService {
    */
   async createUserByAdmin(
     data: AdminCreateUserInput,
-    file?: Express.Multer.File
+    file?: Express.Multer.File,
   ) {
     const { fullName, email, password, role } = data;
 
@@ -235,7 +258,7 @@ class UserService {
   async updateUserByAdmin(
     id: string,
     data: AdminUpdateUserInput,
-    file?: Express.Multer.File
+    file?: Express.Multer.File,
   ) {
     const user = await User.findById(id);
     if (!user) throw new ApiError(httpStatus.NOT_FOUND, "User not found");
@@ -315,7 +338,7 @@ class UserService {
     if (user.role === "admin")
       throw new ApiError(
         httpStatus.FORBIDDEN,
-        "Không thể khóa tài khoản Admin"
+        "Không thể khóa tài khoản Admin",
       );
 
     user.isActive = !user.isActive;
@@ -329,7 +352,7 @@ class UserService {
       await sendEmail(
         email,
         "Chào mừng bạn đến với hệ thống",
-        `<p>Xin chào ${name}, tài khoản của bạn đã được tạo.</p><p>Pass: <b>${pass}</b></p>`
+        `<p>Xin chào ${name}, tài khoản của bạn đã được tạo.</p><p>Pass: <b>${pass}</b></p>`,
       );
     } catch (err) {
       console.error("Gửi mail thất bại:", err);

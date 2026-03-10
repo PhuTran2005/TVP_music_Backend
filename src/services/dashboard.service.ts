@@ -1,7 +1,7 @@
 import { subDays } from "date-fns";
 import axios from "axios";
 import { v2 as cloudinary } from "cloudinary";
-import redisClient from "../config/redis";
+import { cacheRedis, queueRedis } from "../config/redis"; // 🔥 FIX: Sử dụng Dual Redis
 import { getB2Health } from "../config/b2";
 import User from "../models/User";
 import Track from "../models/Track";
@@ -26,15 +26,15 @@ cloudinary.config({
 });
 
 // --- HELPER: LẤY DỮ LIỆU EXTERNAL (DevOps) ---
-// Hàm này chỉ lấy dữ liệu thô (Raw Data), chưa format
 const getExternalSystemHealth = async () => {
   const cacheKey = "dashboard:system_health_external";
 
   try {
-    const cached = await redisClient.get(cacheKey);
+    // 🔥 FIX: Lấy từ cacheRedis (Upstash)
+    const cached = await cacheRedis.get(cacheKey);
     if (cached) return JSON.parse(cached);
   } catch (e) {
-    /* Ignore */
+    console.error("Redis Cache Get Error (External):", e);
   }
 
   console.log("🔌 Fetching External APIs (Cloudinary, Upstash, B2)...");
@@ -49,7 +49,6 @@ const getExternalSystemHealth = async () => {
           bandwidth: {
             usage: res.bandwidth.usage,
             limit: res.bandwidth.limit,
-            // percent sẽ tính sau ở bước processing
           },
           storage: {
             usage: res.storage.usage,
@@ -71,7 +70,7 @@ const getExternalSystemHealth = async () => {
           `https://api.upstash.com/v2/redis/databases/${process.env.UPSTASH_DB_ID}`,
           {
             headers: { Authorization: `Bearer ${process.env.UPSTASH_API_KEY}` },
-          }
+          },
         );
         return {
           dailyRequests: res.data.daily_request_count,
@@ -85,7 +84,7 @@ const getExternalSystemHealth = async () => {
     })(),
 
     // C. Backblaze B2 Health Check
-    getB2Health(),
+    getB2Health().catch(() => null),
   ]);
 
   const result = {
@@ -94,21 +93,24 @@ const getExternalSystemHealth = async () => {
     b2: b2Data,
   };
 
-  // Cache kết quả external trong 1 tiếng
-  await redisClient.setex(cacheKey, EXTERNAL_CACHE_TTL, JSON.stringify(result));
+  // 🔥 FIX: Lưu vào cacheRedis (Upstash)
+  await cacheRedis
+    .setex(cacheKey, EXTERNAL_CACHE_TTL, JSON.stringify(result))
+    .catch((err) => console.error("Redis Cache Set Error (External):", err));
+
   return result;
 };
 
 // --- MAIN SERVICE ---
-
 export const getDashboardData = async (
-  range: "7d" | "30d" | "90d"
+  range: "7d" | "30d" | "90d",
 ): Promise<DashboardData> => {
   const cacheKey = `dashboard:analytics:${range}`;
 
   // A. Check Main Redis Cache
   try {
-    const cachedData = await redisClient.get(cacheKey);
+    // 🔥 FIX: Lấy từ cacheRedis
+    const cachedData = await cacheRedis.get(cacheKey);
     if (cachedData) return JSON.parse(cachedData);
   } catch (err) {
     console.error("Redis Error:", err);
@@ -144,7 +146,7 @@ export const getDashboardData = async (
     Track.countDocuments({ isDeleted: false }),
     Album.countDocuments(),
 
-    // 4. Plays (Current) - Dùng $playCount
+    // 4. Plays (Current)
     Track.aggregate([
       { $match: { isDeleted: false } },
       {
@@ -189,7 +191,7 @@ export const getDashboardData = async (
       { $sort: { _id: 1 } },
     ]),
 
-    // 10. Top Tracks (Lean for performance)
+    // 10. Top Tracks
     Track.find({ isPublic: true, isDeleted: false })
       .sort({ playCount: -1 })
       .limit(5)
@@ -239,7 +241,7 @@ export const getDashboardData = async (
     // 14. Active Users
     User.countDocuments({ updatedAt: { $gte: subDays(new Date(), 1) } }),
 
-    // 15. Queue Stats (BullMQ) - Fix Type Mapping
+    // 15. Queue Stats (BullMQ)
     audioQueue
       .getJobCounts("waiting", "active", "completed", "failed", "delayed")
       .then((counts) => ({
@@ -263,26 +265,23 @@ export const getDashboardData = async (
 
   // --- C. DATA PROCESSING (BFF Logic) ---
 
-  // 1. Storage Calculation (DB representing B2)
   const dbStorageBytes = storageStats?.[0]?.totalBytes ?? 0;
 
-  // 2. Cloudinary Processing & Formatting
   let cloudinaryFormatted = null;
   if (externalHealth?.cloudinary) {
     const c = externalHealth.cloudinary;
-    // Fix gói Free: Nếu API trả về limit = 0, fallback về 25GB
     const bandwidthLimit =
-      c.bandwidth.limit > 0 ? c.bandwidth.limit : 26843545600; // 25GB
+      c.bandwidth.limit > 0 ? c.bandwidth.limit : 26843545600; // 25GB fallback
     const storageLimit = c.storage.limit > 0 ? c.storage.limit : 26843545600;
 
     cloudinaryFormatted = {
       plan: c.plan,
       bandwidth: {
         usage: c.bandwidth.usage,
-        usageReadable: formatBytes(c.bandwidth.usage), // Format sẵn: "350 MB"
+        usageReadable: formatBytes(c.bandwidth.usage),
         limit: bandwidthLimit,
-        limitReadable: formatBytes(bandwidthLimit), // Format sẵn: "25 GB"
-        percent: calculatePercent(c.bandwidth.usage, bandwidthLimit), // Tính % sẵn
+        limitReadable: formatBytes(bandwidthLimit),
+        percent: calculatePercent(c.bandwidth.usage, bandwidthLimit),
       },
       storage: {
         usage: c.storage.usage,
@@ -292,35 +291,34 @@ export const getDashboardData = async (
     };
   }
 
-  // 3. Upstash Processing & Formatting
   let upstashFormatted = null;
   if (externalHealth?.upstash) {
     upstashFormatted = {
       ...externalHealth.upstash,
-      dataSizeReadable: formatBytes(externalHealth.upstash.dataSize), // Format sẵn: "5 MB"
+      dataSizeReadable: formatBytes(externalHealth.upstash.dataSize),
     };
   }
 
-  // 4. Redis Memory (Direct Connection)
+  // 🔥 FIX QUAN TRỌNG: Lấy memory của queueRedis thay vì cacheRedis.
+  // Lý do: Upstash (Serverless) thường chặn lệnh INFO. Trong khi đó, queueRedis
+  // (Redis Cloud / Local) hỗ trợ đầy đủ lệnh INFO và là nơi chứa nhiều dữ liệu nặng nhất.
   let redisMemoryHuman = "0B";
   try {
-    const info = await redisClient.info("memory");
+    const info = await queueRedis.info("memory");
     const match = info.match(/used_memory_human:(.+)/);
     if (match) redisMemoryHuman = match[1].trim();
   } catch (e) {
-    /* ignore */
+    console.warn("Could not retrieve Queue Redis Memory Info");
   }
 
-  // 5. Track Status Object Map
   const systemStatusObj = trackStatusStats.reduce(
     (acc: any, curr) => {
       acc[curr._id] = curr.count;
       return acc;
     },
-    { ready: 0, failed: 0, pending: 0, processing: 0 }
+    { ready: 0, failed: 0, pending: 0, processing: 0 },
   );
 
-  // 6. Basic Stats
   const totalPlays = totalPlaysAgg?.[0]?.total ?? 0;
   const prevTotalPlays = prevTotalPlaysAgg?.[0]?.total ?? 0;
 
@@ -345,15 +343,15 @@ export const getDashboardData = async (
     systemHealth: {
       storage: {
         dbTotalBytes: dbStorageBytes,
-        dbReadable: formatBytes(dbStorageBytes), // Backend format luôn (đại diện cho B2)
+        dbReadable: formatBytes(dbStorageBytes),
         b2Status: externalHealth?.b2 || null,
         cloudinary: cloudinaryFormatted,
       },
       queue: queueStats as any,
       trackStatus: systemStatusObj,
       redis: {
-        memory: redisMemoryHuman,
-        upstash: upstashFormatted,
+        memory: redisMemoryHuman, // RAM của Queue Worker
+        upstash: upstashFormatted, // Thông số quota của Upstash Cache
       },
     },
     charts: {
@@ -368,10 +366,11 @@ export const getDashboardData = async (
 
   // E. Save to Cache
   try {
-    await redisClient.setex(
+    // 🔥 FIX: Lưu cache tổng hợp vào cacheRedis (Upstash)
+    await cacheRedis.setex(
       cacheKey,
       DASHBOARD_CACHE_TTL,
-      JSON.stringify(result)
+      JSON.stringify(result),
     );
   } catch (err) {
     console.error("Redis Set Error:", err);

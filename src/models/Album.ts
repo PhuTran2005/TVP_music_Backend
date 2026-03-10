@@ -41,7 +41,7 @@ export interface IAlbum extends Document {
 const AlbumSchema = new Schema<IAlbum>(
   {
     // --- BASIC ---
-    title: { type: String, required: true, index: true, trim: true },
+    title: { type: String, required: true, trim: true },
     slug: { type: String, unique: true, required: true },
     artist: { type: Schema.Types.ObjectId, ref: "Artist", required: true },
     description: { type: String, maxlength: 2000 },
@@ -86,7 +86,7 @@ const AlbumSchema = new Schema<IAlbum>(
     timestamps: true,
     toJSON: { virtuals: true },
     toObject: { virtuals: true },
-  }
+  },
 );
 
 // --- INDEXING STRATEGY ---
@@ -105,7 +105,6 @@ AlbumSchema.index({ isPublic: 1, playCount: -1 });
 
 // 5. New Releases Global
 AlbumSchema.index({ isPublic: 1, releaseDate: -1 });
-AlbumSchema.index({ title: "text", tags: "text" });
 // --- MIDDLEWARE ---
 AlbumSchema.pre("save", async function () {
   if (this.isModified("releaseDate") || this.isNew) {

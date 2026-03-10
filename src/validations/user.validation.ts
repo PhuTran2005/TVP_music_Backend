@@ -12,7 +12,7 @@ const usernameRule = z
   .max(30, "Username tối đa 30 ký tự")
   .regex(
     /^[a-z0-9_]+$/,
-    "Username chỉ được chứa chữ thường, số và dấu gạch dưới"
+    "Username chỉ được chứa chữ thường, số và dấu gạch dưới",
   );
 
 // --- 1. USER ACTIONS (Người dùng tự thao tác) ---
@@ -54,7 +54,7 @@ export const getUsersSchema = z.object({
     role: z.enum(["user", "artist", "admin"]).optional(),
     isActive: z.enum(["true", "false"]).optional(),
     isVerified: z.enum(["true", "false"]).optional(),
-    sort: z.enum(["newest", "oldest"]).default("newest"),
+    sort: z.enum(["newest", "oldest", "popular", "name"]).default("newest"),
   }),
 });
 

@@ -5,7 +5,7 @@ import Artist from "../models/Artist";
 import User, { IUser } from "../models/User";
 import ApiError from "../utils/ApiError";
 import httpStatus from "http-status";
-import { generateSafeSlug } from "../utils/slug";
+import { generateSafeSlug, generateUniqueSlug } from "../utils/slug";
 import { deleteFileFromCloud } from "../utils/cloudinary";
 import {
   AlbumFilterInput,
@@ -14,83 +14,104 @@ import {
 } from "../validations/album.validation";
 import { parseGenreIds, parseTags } from "../utils/helper";
 import Genre from "../models/Genre";
+import { console } from "inspector";
 
 class AlbumService {
   /**
-   * 1. CREATE ALBUM
+   * ==========================================
+   * 1. CREATE ALBUM (Chuẩn Transaction)
+   * ==========================================
    */
   async createAlbum(
     currentUser: IUser,
     data: CreateAlbumInput,
-    file?: Express.Multer.File
+    file?: Express.Multer.File,
   ) {
     let targetArtistId: string;
 
-    // A. Xác định Artist
+    // 1. Phân quyền và xác định Artist
     if (currentUser.role === "admin") {
-      if (!data.artist) {
+      if (!data.artist)
         throw new ApiError(httpStatus.BAD_REQUEST, "Admin phải chọn Nghệ sĩ");
-      }
       targetArtistId = data.artist;
     } else {
-      if (!currentUser.artistProfile) {
+      if (!currentUser.artistProfile)
         throw new ApiError(httpStatus.FORBIDDEN, "Bạn chưa có hồ sơ Nghệ sĩ");
-      }
       targetArtistId = currentUser.artistProfile.toString();
     }
 
-    const artist = await Artist.findById(targetArtistId);
-    if (!artist)
+    const artistExists = await Artist.exists({ _id: targetArtistId });
+    if (!artistExists)
       throw new ApiError(httpStatus.NOT_FOUND, "Nghệ sĩ không tồn tại");
 
-    // B. Prepare Data
+    // 2. Chuẩn bị dữ liệu
     const genreIds = parseGenreIds(data.genreIds);
-    const tagsArray = parseTags(data.tags); // Helper parse array string -> array
-    const slug = await generateSafeSlug(Album, data.title);
+    const tagsArray = parseTags(data.tags);
+    const slug = await generateUniqueSlug(Album, data.title);
     const coverPath = file ? file.path : "";
 
-    let newAlbumId: Types.ObjectId | null = null;
+    // 🔥 BẮT ĐẦU TRANSACTION
+    const session = await mongoose.startSession();
+    session.startTransaction();
 
     try {
-      const album = await Album.create({
-        ...data, // Gộp title, description, label, upc, copyright, themeColor
-        slug,
-        artist: targetArtistId,
-        type: data.type || "album",
-        genres: genreIds,
-        tags: tagsArray,
+      // 3. Tạo Album (Truyền session vào)
+      // Lưu ý: create với mảng [data] khi dùng session
+      const [album] = await Album.create(
+        [
+          {
+            ...data,
+            slug,
+            artist: targetArtistId,
+            type: data.type || "album",
+            genres: genreIds,
+            tags: tagsArray,
+            releaseDate: data.releaseDate
+              ? new Date(data.releaseDate)
+              : new Date(),
+            coverImage: coverPath,
+            isPublic: String(data.isPublic) === "true",
+            totalTracks: 0,
+            totalDuration: 0,
+            playCount: 0,
+            likeCount: 0,
+          },
+        ],
+        { session },
+      );
 
-        releaseDate: data.releaseDate ? new Date(data.releaseDate) : new Date(),
-        // releaseYear tự tính trong Middleware model
+      // 4. Update Counter cho Artist
+      await Artist.findByIdAndUpdate(
+        targetArtistId,
+        { $inc: { totalAlbums: 1 } },
+        { session },
+      );
 
-        coverImage: coverPath,
-        isPublic: String(data.isPublic) === "true",
-
-        // Init Counters
-        totalTracks: 0,
-        totalDuration: 0,
-        playCount: 0,
-        likeCount: 0,
-      });
-
-      newAlbumId = album._id;
-
-      // C. Update Artist Counter
-      await Artist.findByIdAndUpdate(targetArtistId, {
-        $inc: { totalAlbums: 1 },
-      });
+      // 5. Update Counter cho Genres
       if (genreIds.length > 0) {
         await Genre.updateMany(
           { _id: { $in: genreIds } },
-          { $inc: { albumCount: 1 } }
+          { $inc: { albumCount: 1 } },
+          { session },
         );
       }
+
+      // 🔥 NẾU TẤT CẢ OK -> COMMIT LƯU VÀO DB
+      await session.commitTransaction();
       return album;
     } catch (error) {
-      if (coverPath)
-        await deleteFileFromCloud(coverPath, "image").catch(console.error);
-      if (newAlbumId) await Album.findByIdAndDelete(newAlbumId);
+      // 🚨 NẾU CÓ LỖI -> ROLLBACK DB (Không có gì được lưu)
+      await session.abortTransaction();
+
+      // Xóa file rác vừa up lên Cloudinary (nếu có)
+      if (coverPath) {
+        deleteFileFromCloud(coverPath, "image").catch((err) =>
+          console.error("Lỗi dọn rác Cloudinary khi Create Album failed:", err),
+        );
+      }
       throw error;
+    } finally {
+      session.endSession();
     }
   }
 
@@ -101,7 +122,7 @@ class AlbumService {
     id: string,
     currentUser: IUser,
     data: UpdateAlbumInput,
-    file?: Express.Multer.File
+    file?: Express.Multer.File,
   ) {
     const album = await Album.findById(id);
     if (!album) throw new ApiError(httpStatus.NOT_FOUND, "Album not found");
@@ -118,7 +139,7 @@ class AlbumService {
       if (currentUser.role !== "admin")
         throw new ApiError(
           httpStatus.FORBIDDEN,
-          "Chỉ Admin mới được đổi Artist"
+          "Chỉ Admin mới được đổi Artist",
         );
 
       const newArtistExists = await Artist.exists({ _id: data.artist });
@@ -134,7 +155,12 @@ class AlbumService {
     }
 
     // B. Update Metadata
-    if (data.title) album.title = data.title;
+    if (data.title && data.title !== album.title) {
+      album.title = data.title;
+
+      // 🔥 TRUYỀN THÊM ID VÀO ĐÂY (album._id)
+      album.slug = await generateUniqueSlug(Album, data.title, album._id);
+    }
     if (data.description) album.description = data.description;
     if (data.type) album.type = data.type;
 
@@ -155,10 +181,10 @@ class AlbumService {
       const newGenreIdsStr = newGenreIds.map((id: any) => id.toString());
 
       const addedGenres = newGenreIdsStr.filter(
-        (id) => !oldGenreIdsStr.includes(id)
+        (id) => !oldGenreIdsStr.includes(id),
       );
       const removedGenres = oldGenreIdsStr.filter(
-        (id) => !newGenreIdsStr.includes(id)
+        (id) => !newGenreIdsStr.includes(id),
       );
 
       const promises = [];
@@ -166,8 +192,8 @@ class AlbumService {
         promises.push(
           Genre.updateMany(
             { _id: { $in: addedGenres } },
-            { $inc: { albumCount: 1 } }
-          )
+            { $inc: { albumCount: 1 } },
+          ),
         );
       }
       // 2. 🔥 FIX: Giảm count cho Genre bị gỡ (Thêm điều kiện $gt: 0)
@@ -178,8 +204,8 @@ class AlbumService {
               _id: { $in: removedGenres },
               albumCount: { $gt: 0 }, // Chỉ trừ nếu đang > 0
             },
-            { $inc: { albumCount: -1 } }
-          )
+            { $inc: { albumCount: -1 } },
+          ),
         );
       }
 
@@ -196,7 +222,7 @@ class AlbumService {
     if (file) {
       if (album.coverImage && !album.coverImage.includes("default")) {
         await deleteFileFromCloud(album.coverImage, "image").catch(
-          console.error
+          console.error,
         );
       }
       album.coverImage = file.path;
@@ -208,6 +234,9 @@ class AlbumService {
 
   /**
    * 3. GET LIST (Advanced Sort)
+   */
+  /**
+   * 3. GET LIST (Advanced Sort & ReDoS Protection)
    */
   async getAlbums(filter: AlbumFilterInput) {
     const {
@@ -224,22 +253,27 @@ class AlbumService {
     const skip = (page - 1) * limit;
     const query: any = {};
 
-    if (keyword) query.title = { $regex: keyword, $options: "i" };
+    if (keyword) {
+      // 🔥 BẢO MẬT: Escape các ký tự đặc biệt của Regex trước khi query
+      const safeKeyword = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      query.title = { $regex: safeKeyword, $options: "i" };
+    }
+
     if (artistId) query.artist = artistId;
     if (year) query.releaseYear = year;
     if (genreId) query.genres = genreId;
     if (type) query.type = type;
     if (isPublic !== undefined) query.isPublic = isPublic;
-    // Sorting Logic
+
     let sortOption: any = { releaseDate: -1 };
-    if (sort === "popular") sortOption = { playCount: -1 }; // Sắp xếp theo lượt nghe
+    if (sort === "popular") sortOption = { playCount: -1 };
     if (sort === "oldest") sortOption = { releaseDate: 1 };
     if (sort === "name") sortOption = { title: 1 };
 
     const [albums, total] = await Promise.all([
       Album.find(query)
-        .populate("artist", "name avatar slug")
-        .select("-tracks") // Ẩn track
+        .populate("artist", "name avatar slug isVerified") // Thêm isVerified để UI có dấu tích xanh
+        .select("-tracks")
         .skip(skip)
         .limit(limit)
         .sort(sortOption)
@@ -258,13 +292,15 @@ class AlbumService {
     };
   }
 
-  // Các method deleteAlbum, getAlbumDetail giữ nguyên logic
   /**
    * 3. DELETE ALBUM (Fix: Giảm Counter & Unlink Tracks)
    */
+  /**
+   * 3. DELETE ALBUM (Chuẩn Transaction & An toàn file)
+   */
   async deleteAlbum(id: string, currentUser: IUser) {
     const album = await Album.findById(id);
-    if (!album) throw new ApiError(httpStatus.NOT_FOUND, "Not found");
+    if (!album) throw new ApiError(httpStatus.NOT_FOUND, "Album not found");
 
     const isOwner =
       currentUser.artistProfile &&
@@ -274,82 +310,104 @@ class AlbumService {
       throw new ApiError(httpStatus.FORBIDDEN, "Không có quyền xóa");
     }
 
-    // 1. Unlink Tracks (Quan trọng: Không xóa track, chỉ gỡ khỏi album)
-    // Các bài hát này sẽ trở thành Single (album = null)
-    // Đồng thời giảm Duration của Album về 0 (đã xóa album thì ko cần quan tâm, nhưng logic clean là vậy)
-    await Track.updateMany({ album: id }, { $unset: { album: "" } });
+    const coverImageToDelete = album.coverImage;
 
-    // 2. 🔥 DECREMENT COUNTER (Giảm số lượng album của Artist)
-    if (album.artist) {
-      await Artist.findByIdAndUpdate(album.artist, {
-        $inc: { totalAlbums: -1 },
-      });
-    }
+    // 🔥 BẮT ĐẦU TRANSACTION
+    const session = await mongoose.startSession();
+    session.startTransaction();
 
-    if (album.genres && album.genres.length > 0) {
-      await Genre.updateMany(
-        {
-          _id: { $in: album.genres },
-          albumCount: { $gt: 0 }, // 🔥 FIX: Chỉ trừ nếu đang > 0
-        },
-        { $inc: { albumCount: -1 } }
+    try {
+      // 1. Unlink Tracks (Gỡ bài hát khỏi album)
+      await Track.updateMany(
+        { album: id },
+        { $unset: { album: "" } },
+        { session },
       );
-    }
-    // 3. Xóa ảnh trên Cloud
-    if (album.coverImage) {
-      deleteFileFromCloud(album.coverImage, "image").catch(console.error);
-    }
-    // 4. Xóa Album DB
-    await album.deleteOne();
 
-    return { message: "Xóa album thành công" };
+      // 2. Giảm Counter của Artist
+      if (album.artist) {
+        await Artist.findByIdAndUpdate(
+          album.artist,
+          { $inc: { totalAlbums: -1 } },
+          { session },
+        );
+      }
+
+      // 3. Giảm Counter của Genre
+      if (album.genres && album.genres.length > 0) {
+        await Genre.updateMany(
+          {
+            _id: { $in: album.genres },
+            albumCount: { $gt: 0 },
+          },
+          { $inc: { albumCount: -1 } },
+          { session },
+        );
+      }
+
+      // 4. Xóa Album khỏi DB
+      await album.deleteOne({ session });
+
+      // 🔥 LƯU VÀO DB
+      await session.commitTransaction();
+
+      // 🧹 SAU KHI XÓA DB THÀNH CÔNG: Mới được xóa ảnh trên Cloudinary
+      if (coverImageToDelete && !coverImageToDelete.includes("default")) {
+        deleteFileFromCloud(coverImageToDelete, "image").catch(console.error);
+      }
+
+      return { message: "Xóa đĩa nhạc thành công" };
+    } catch (error) {
+      await session.abortTransaction();
+      throw error;
+    } finally {
+      session.endSession();
+    }
   }
 
   /**
    * 4. GET DETAIL
    */
+  /**
+   * 4. GET DETAIL (Optimized Payload)
+   */
   async getAlbumDetail(
     slugOrId: string,
     currentUserId?: string,
-    userRole?: string
+    userRole?: string,
   ) {
     const isId = /^[0-9a-fA-F]{24}$/.test(slugOrId);
     const query = isId ? { _id: slugOrId } : { slug: slugOrId };
 
     const album = await Album.findOne(query)
       .populate("artist", "name avatar slug isVerified")
-      .populate("genres", "name slug")
-      // Populate Tracks thông qua Virtual Field (Schema đã định nghĩa)
+      .populate("genres", "name slug color") // Lấy thêm color để UI hiển thị đẹp hơn
       .populate({
         path: "tracks",
-        match: { status: "ready" }, // Chỉ lấy bài đã xử lý xong
-        select: "title slug duration coverImage playCount trackUrl isPublic",
+        match: { status: "ready" },
+        // Chỉ lấy những trường cần thiết nhất của Track
+        select:
+          "title slug duration playCount coverImage trackUrl isPublic explicit",
         options: { sort: { trackNumber: 1, createdAt: 1 } },
         populate: [
           {
             path: "artist",
             select: "name slug",
           },
-          {
-            path: "album",
-            select: "title slug coverImage",
-          },
         ],
       });
 
-    if (!album) throw new ApiError(httpStatus.NOT_FOUND, "Album not found");
+    if (!album)
+      throw new ApiError(httpStatus.NOT_FOUND, "Không tìm thấy đĩa nhạc");
 
     // Logic Check Private
     if (!album.isPublic) {
-      // Logic: Chỉ Owner và Admin được xem
       const albumArtistId =
         (album.artist as any)._id?.toString() || album.artist.toString();
 
       const isOwner =
         currentUserId &&
-        // Admin
         (userRole === "admin" ||
-          // User sở hữu Artist Profile này
           (await User.exists({
             _id: currentUserId,
             artistProfile: albumArtistId,
@@ -358,7 +416,7 @@ class AlbumService {
       if (!isOwner) {
         throw new ApiError(
           httpStatus.FORBIDDEN,
-          "Album này đang ở chế độ riêng tư"
+          "Đĩa nhạc này đang ở chế độ riêng tư",
         );
       }
     }
@@ -366,5 +424,4 @@ class AlbumService {
     return album;
   }
 }
-
 export default new AlbumService();

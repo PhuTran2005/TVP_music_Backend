@@ -12,14 +12,14 @@ export const getPublicProfile = catchAsync(
 
     const user = await UserService.getPublicProfile(
       req.params.id,
-      currentUserId
+      currentUserId,
     );
 
     res.status(httpStatus.OK).json({
       success: true,
       data: user,
     });
-  }
+  },
 );
 
 // 2. PRIVATE: Update Profile (User tự sửa)
@@ -27,7 +27,7 @@ export const updateProfile = catchAsync(async (req: Request, res: Response) => {
   const user = await UserService.updateProfile(
     req.user!._id.toString(),
     req.body,
-    req.file
+    req.file,
   );
 
   res.status(httpStatus.OK).json({
@@ -46,14 +46,14 @@ export const changePassword = catchAsync(
       success: true,
       message: "Đổi mật khẩu thành công",
     });
-  }
+  },
 );
 
 // 4. PRIVATE: Toggle Follow (Follow/Unfollow)
 export const toggleFollow = catchAsync(async (req: Request, res: Response) => {
   const result = await UserService.toggleFollow(
     req.user!._id.toString(),
-    req.params.id
+    req.params.id,
   );
 
   res.status(httpStatus.OK).json({
@@ -68,12 +68,7 @@ export const toggleFollow = catchAsync(async (req: Request, res: Response) => {
 // 5. ADMIN: Get List Users
 export const getUsers = catchAsync(async (req: Request, res: Response) => {
   // Ép kiểu query sang FilterDTO
-  const filter = {
-    page: Number(req.query.page) || 1,
-    limit: Number(req.query.limit) || 10,
-    keyword: req.query.keyword as string,
-    role: req.query.role as string,
-  };
+  const filter = req.query as unknown as UserFilterInput;
 
   const result = await UserService.getUsers(filter);
 
@@ -100,7 +95,7 @@ export const updateUser = catchAsync(async (req: Request, res: Response) => {
   const user = await UserService.updateUserByAdmin(
     req.params.id,
     req.body,
-    req.file
+    req.file,
   );
 
   res.status(httpStatus.OK).json({
